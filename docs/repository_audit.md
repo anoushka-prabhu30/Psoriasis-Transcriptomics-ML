@@ -17,6 +17,10 @@
 - The GEO series matrix, R workspaces, caches, local checkpoints, credentials, and editor session files are excluded through `.gitignore`.
 - The final presentation and analytical PDF are retained in `reports/` and are within ordinary GitHub file-size limits.
 
+## Visual asset check
+
+- The README figure paths resolve locally. The displayed model-comparison figure was visually checked for readability and supports the reported 77.20% grouped-CV LDA result.
+
 ## Provenance
 
 Original supplied source files were not modified. The repository contains copied, organized project artifacts and selected figures extracted from the supplied presentation for README display.
