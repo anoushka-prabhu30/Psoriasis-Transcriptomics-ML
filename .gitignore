@@ -1,0 +1,45 @@
+# R session state and transient analysis artifacts
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+*.RData
+*.Rhistory
+*.Rproj
+
+# Quarto / knitr caches and rendered intermediates
+_freeze/
+_site/
+_book/
+*.utf8.md
+*.knit.md
+*_files/
+*.cache/
+cache/
+
+# Local data and large generated checkpoints
+data/raw/
+analysis/checkpoints/
+analysis/*.RData
+*.rds
+*.RDS
+
+# Credentials, configuration, and editor files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+.Renviron
+.Rprofile
+.vscode/
+.idea/
+
+# OS and temporary files
+.DS_Store
+Thumbs.db
+~$*
+*.tmp
+*.bak
+work/

@@ -1,0 +1,3091 @@
+---
+title: "Gene Expression Profiling and Classification of Healthy, Lesional and Non-Lesional Skin"
+author: "Anoushka Prabhu"
+subtitle: "AS.410.671 - Gene Expression Data Analysis and Visualization | Final Project"
+format:
+  pdf:
+    documentclass: article
+    papersize: letter
+    geometry: margin=0.75in
+    fontsize: 10pt
+    fig-pos: H
+    toc: true
+editor: source
+execute:
+  echo: true
+  cache: false
+---
+
+# 1. Introduction
+
+## 1.1 Background
+
+Psoriasis is a chronic immune-mediated inflammatory disease characterized by abnormal skin cell proliferation and inflammation. Gene expression profiling can help identify molecular differences between healthy skin, lesional psoriatic skin, and non-lesional skin from individuals with psoriasis.
+
+## 1.2 Research Objective
+
+The objective of this project is to investigate whether gene expression profiles can distinguish the three skin conditions and determine whether non-lesional psoriatic skin exhibits molecular alterations compared with healthy skin.
+
+## 1.3 Dataset Description
+
+The publicly available dataset GSE13355 was obtained from the Gene Expression Omnibus (GEO).
+
+- Organism: Homo sapiens
+- Platform: Affymetrix Human Genome U133 Plus 2.0 Array (GPL570)
+- Total samples: 180
+- Healthy control skin (NN): 64 samples
+- Non-lesional psoriatic skin (PN): 58 samples
+- Lesional psoriatic skin (PP): 58 samples
+
+The original investigators processed the microarray data using Robust Multichip Average (RMA) normalization and adjusted the log-scale expression values for batch and sex effects.
+
+Dataset source: [GSE13355 - Gene Expression Omnibus](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE13355). Associated publication: Nair et al. (2009), Nature Genetics 41:199–204 (PMID 19169254).
+
+## 1.4 Analysis Workflow
+
+Import and annotate samples → assess normalization → identify and remove outliers → filter low-variability probes → exploratory PCA → assess statistical assumptions → patient-blocked limma and BH correction → select features → confirmatory PCA and clustering → patient-grouped classification → discriminant gene mapping → DAVID enrichment → conclusions.
+
+Classification preprocessing is repeated within training and cross-validation partitions.
+
+## 1.5 Analytical Tools
+
+| Package or tool | Purpose |
+|---|---|
+| Base R and stats | Data wrangling, statistical tests, PCA, clustering and base graphics. |
+| gplots | Correlation heatmap color gradients. |
+| limma | Patient-blocked linear models and empirical Bayes moderation. |
+| MASS | Linear discriminant analysis. |
+| caret | Patient-stratified folds and confusion-matrix metrics. |
+| e1071 | Linear support vector machines. |
+| randomForest | Ensembles of decision trees. |
+| AnnotationDbi | Probe-to-gene identifier mapping. |
+| hgu133plus2.db | Affymetrix platform-specific gene annotations. |
+| DAVID | Functional annotation and enrichment. |
+
+# 2. Data Import and Wrangling
+
+## 2.1 Initial File Inspection
+
+The GEO series matrix file contains gene expression measurements and sample metadata.
+
+```{r}
+# Confirm the working directory
+getwd()
+# Verify input file
+file.exists("GSE13355_series_matrix.txt")
+# Inspect the first five lines
+readLines("GSE13355_series_matrix.txt", n=5)
+invisible(gc())
+```
+
+## 2.2 Importing the Gene Expression Matrix
+
+The expression table is imported using its previously identified boundaries. Numeric column types are specified to improve memory efficiency during data import.
+
+```{r}
+# Read only the metadata and table header
+geo.lines <- readLines(
+"GSE13355_series_matrix.txt", n=75)
+# Identify the beginning of the expression table
+start <- grep("^!series_matrix_table_begin",
+geo.lines)
+start
+# Number of probe sets identified during file inspection
+n.probes <- 54675
+# Import expression matrix
+dat <- read.table(
+"GSE13355_series_matrix.txt",
+sep="\t",
+header=T,
+row.names=1,
+skip=start,
+nrows=n.probes,
+check.names=F,
+colClasses=c("character",rep("numeric",180)),
+comment.char="")
+# Examine matrix dimensions
+dim(dat)
+# Examine first five rows and columns
+dat[1:5,1:5]
+# Display sample identifiers
+colnames(dat)[1:10]
+invisible(gc())
+```
+
+The imported expression matrix contains 54,675 Affymetrix probe sets and 180 samples, consistent with the dataset description provided by GEO.
+
+The complete expression matrix contains 9,841,500 expression measurements.
+
+## 2.3 Sample Metadata and Class Identification
+
+Sample metadata are examined to identify the biological classes and individual patient identifiers.
+
+```{r}
+# Identify sample metadata fields
+meta <- grep("^!Sample_",geo.lines,value=T)
+# Display available metadata fields
+meta.names <- sapply(
+strsplit(meta,"\t"),
+function(x)
+x[1])
+meta.names
+# Extract sample titles
+sample.title <- grep(
+"^!Sample_title\t",
+geo.lines,value=T)
+sample.title <- strsplit(
+sample.title,"\t")[[1]][-1]
+# Remove quotation marks
+sample.title <- gsub('"',"",sample.title)
+# Examine number of sample titles
+length(sample.title)
+# Display first ten sample titles
+sample.title[1:10]
+# Display last ten sample titles
+sample.title[171:180]
+```
+
+## 2.4 Sample Annotation and Class Distribution
+
+```{r}
+# Extract biological class labels
+groups <- factor(
+sub("Individual_[0-9]+_([A-Z]+)_sample",
+"\\1",sample.title),
+levels=c("NN","PN","PP"))
+# Extract patient identifiers
+patient <- sub(
+"Individual_([0-9]+)_[A-Z]+_sample",
+"\\1",sample.title)
+# Extract GEO sample identifiers
+gsm <- grep(
+"^!Sample_geo_accession\t",
+geo.lines,value=T)
+gsm <- strsplit(gsm,"\t")[[1]][-1]
+gsm <- gsub('"',"",gsm)
+# Construct sample annotation data frame
+ann <- data.frame(
+Sample=gsm,
+Patient=patient,
+Class=groups)
+# Verify sample alignment
+all(ann$Sample == colnames(dat))
+stopifnot(identical(ann$Sample,colnames(dat)), !anyNA(ann$Class))
+# Examine annotation dimensions
+dim(ann)
+# Display first six samples
+head(ann)
+# Calculate class counts
+table(ann$Class)
+# Calculate number of unique individuals
+length(unique(ann$Patient))
+# Verify paired psoriasis samples
+intersect.patients <- intersect(
+ann$Patient[ann$Class=="PN"],
+ann$Patient[ann$Class=="PP"])
+length(intersect.patients)
+# Assign class colors
+class.col <- c(
+"NN"="lightblue",
+"PN"="orange",
+"PP"="red")
+# Remove metadata objects no longer required
+rm(geo.lines,meta,meta.names,
+sample.title,gsm)
+invisible(gc())
+```
+
+The dataset consists of 180 skin biopsy samples obtained from 122 unique individuals. The 58 psoriasis patients contributed both lesional and non-lesional skin samples, while 64 healthy participants contributed one sample each.
+
+## 2.5 Visualization of Sample Class Distribution
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+# Calculate sample counts
+class.count <- table(ann$Class)
+# Adjust plot margins
+par(mar=c(5,5,4,2))
+# Plot sample distribution
+bp <- barplot(
+class.count,
+col=c("lightblue","orange","red"),
+names.arg=c("Healthy\n(NN)",
+"Non-lesional\n(PN)",
+"Lesional\n(PP)"),
+main="Sample Class Distribution\nGSE13355 Psoriasis Dataset",
+xlab="Skin Classification",
+ylab="Number of Samples",
+ylim=c(0,80),
+cex.names=0.9,
+border="black")
+# Display sample counts
+text(bp,class.count+4,
+labels=class.count,cex=1)
+```
+
+The three biological classes have relatively balanced sample sizes. However, the non-lesional and lesional samples originate from the same patients and are therefore not statistically independent.
+
+# 3. Data Transformation and Normalization Assessment
+
+## 3.1 Expression Data Summary
+
+The original investigators processed the microarray data using RMA normalization and adjusted the log-scale expression measurements for batch and sex effects.
+
+```{r}
+# Examine dimensions
+dim(dat)
+# Examine expression range
+range(sapply(dat,range,na.rm=T))
+# Check for missing values
+sum(sapply(dat,function(x) sum(is.na(x))))
+# Calculate sample means
+dat.mean <- sapply(dat,mean,na.rm=T)
+# Calculate sample standard deviations
+dat.sd <- sapply(dat,sd,na.rm=T)
+# Summarize sample means
+summary(dat.mean)
+# Summarize sample standard deviations
+summary(dat.sd)
+invisible(gc())
+```
+
+The expression matrix contains 54,675 probe sets and 180 samples, with no missing values. Expression measurements range from -5.967644 to 7.355422.
+
+Sample means are approximately centered around zero, while sample standard deviations range from 0.2149 to 0.5862.
+
+Since the expression measurements have already undergone RMA normalization and adjustment, no additional log transformation is performed.
+
+## 3.2 Visualization of Expression Distributions
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+# Plot expression distributions
+boxplot(
+dat,
+col=class.col[as.character(ann$Class)],
+outline=F,
+xaxt="n",
+main="Distribution of Expression Values Across Samples",
+xlab="Samples",
+ylab="Adjusted Expression Values")
+abline(h=0,col="grey",lty=2)
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+fill=class.col,
+cex=0.8,
+bg="white")
+invisible(gc())
+```
+
+## 3.3 Expression Density Plots
+
+Density plots are used to examine the overall distribution of expression measurements across samples.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+# Calculate expression densities
+dat.density <- lapply(dat,density)
+# Determine plotting ranges
+x.range <- range(sapply(
+dat.density,function(x)
+range(x$x)))
+y.range <- range(sapply(
+dat.density,function(x)
+range(x$y)))
+# Create empty density plot
+plot(
+x.range,y.range,
+type="n",
+xlab="Adjusted Expression Values",
+ylab="Density",
+main="Expression Density Profiles Across Samples")
+# Plot sample densities
+for(i in 1:ncol(dat)){
+lines(
+dat.density[[i]],
+col=class.col[as.character(ann$Class[i])],
+lwd=1) }
+abline(v=0,col="grey",lty=2)
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+col=class.col,
+lwd=2,
+cex=0.8,
+bg="white")
+# Remove density objects
+rm(dat.density,x.range,y.range)
+invisible(gc())
+```
+
+The density profiles demonstrate that expression measurements are approximately centered around zero, with broadly similar distributions across samples. No additional normalization or log transformation is performed.
+
+# 4. Outlier Assessment
+
+## 4.1 Pearson Correlation Analysis
+
+Pearson correlation is used to examine similarities between sample expression profiles.
+
+```{r}
+library(gplots)
+# Calculate sample correlation matrix
+dat.cor <- cor(dat,use="pairwise.complete.obs")
+# Examine dimensions
+dim(dat.cor)
+# Examine first five rows and columns
+dat.cor[1:5,1:5]
+# Examine correlation range
+range(dat.cor)
+# Summarize correlations between distinct samples
+summary(dat.cor[upper.tri(dat.cor)])
+invisible(gc())
+```
+
+The Pearson correlation matrix contains 180 rows and 180 columns. Correlations between distinct samples range from -0.6536 to 0.7773, with a median correlation of 0.0294.
+
+## 4.2 Pearson Correlation Heatmap
+
+```{r}
+#| fig-width: 9
+#| fig-height: 9
+# Set plot layout
+layout(matrix(
+c(1,1,1,1,1,1,1,1,2,2),
+5,2,byrow=T))
+par(oma=c(3,3,1,1))
+# Define color panel
+cx <- colorpanel(25,"blue","white","red")
+# Define correlation legend
+leg <- seq(-1,1,length=25)
+# Plot correlation heatmap
+par(mar=c(4,4,4,2))
+image(
+dat.cor,
+main="Pearson Correlation Heatmap",
+axes=F,
+col=cx,
+zlim=c(-1,1))
+axis(1,
+at=c(31.5,92.5,150.5)/179,
+labels=c("NN","PN","PP"))
+axis(2,
+at=c(31.5,92.5,150.5)/179,
+labels=c("NN","PN","PP"),
+las=2)
+# Separate biological classes
+abline(v=c(63.5,121.5)/179,
+col="black",lwd=1)
+abline(h=c(63.5,121.5)/179,
+col="black",lwd=1)
+# Plot correlation legend
+par(mar=c(4,4,1,2))
+image(as.matrix(leg),
+col=cx,
+axes=F,
+zlim=c(-1,1))
+axis(1,
+at=seq(0,1,length=5),
+labels=seq(-1,1,length=5))
+mtext("Pearson Correlation",
+side=1,line=2)
+# Reset plot layout
+layout(1)
+par(oma=c(0,0,0,0))
+par(mar=c(5,4,4,2)+0.1)
+```
+
+The heatmap reveals predominantly positive correlations within biological classes. Healthy and non-lesional skin samples exhibit greater similarity to each other, whereas lesional skin samples exhibit predominantly negative correlations with both groups.
+
+## 4.3 Hierarchical Clustering for Outlier Detection
+
+Hierarchical clustering is performed using Euclidean distance and complete linkage.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+invisible(gc())
+# Transpose expression matrix
+dat.t <- t(dat)
+# Calculate Euclidean distances
+dat.dist <- dist(dat.t)
+# Remove temporary matrix
+rm(dat.t)
+invisible(gc())
+# Perform hierarchical clustering
+dat.hclust <- hclust(dat.dist)
+# Remove distance object
+rm(dat.dist)
+# Adjust plot margins
+par(mar=c(5,5,4,2))
+# Plot dendrogram
+plot(
+dat.hclust,
+labels=F,
+main="Hierarchical Clustering of Skin Samples",
+xlab="Samples",
+ylab="Euclidean Distance",
+sub="",
+hang=-1)
+# Add colored class markers
+points(
+1:ncol(dat),
+rep(0,ncol(dat)),
+pch=15,
+col=class.col[as.character(
+ann$Class[dat.hclust$order])],
+cex=0.8,
+xpd=T)
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+col=class.col,
+pch=15,
+cex=0.8,
+bg="white")
+invisible(gc())
+```
+
+The dendrogram demonstrates substantial separation of lesional skin samples from healthy and non-lesional skin samples. A small, relatively isolated branch requires further outlier assessment.
+
+## 4.4 Coefficient of Variation versus Mean
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+# Calculate coefficient of variation
+dat.cv <- dat.sd/dat.mean
+# Create empty plot
+plot(
+dat.mean,dat.cv,
+type="n",
+xlab="Mean Expression",
+ylab="Coefficient of Variation",
+main="Coefficient of Variation versus Mean")
+points(
+dat.mean,dat.cv,
+pch=21,
+bg=class.col[as.character(ann$Class)],
+col=1)
+abline(v=0,h=0,col="grey",lty=2)
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+pt.bg=class.col,
+pch=21,
+cex=0.8,
+bg="white")
+```
+
+The coefficient of variation plot exhibits extremely large positive and negative values because adjusted expression means are close to zero. Therefore, conventional CV is not considered a reliable outlier detection criterion for this dataset.
+
+## 4.5 Average Sample Correlation
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+# Calculate average sample correlation
+dat.avg <- apply(dat.cor,1,mean)
+# Create empty plot
+plot(
+c(1,length(dat.avg)),
+range(dat.avg),
+type="n",
+xlab="Sample Index",
+ylab="Average Pearson Correlation",
+main="Average Sample Correlation")
+points(
+dat.avg,
+bg=class.col[as.character(ann$Class)],
+col=1,pch=21)
+abline(h=mean(dat.avg),
+col="grey",lty=2)
+abline(v=c(64.5,122.5),
+col="grey",lty=2)
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+pt.bg=class.col,
+pch=21,
+cex=0.8,
+bg="white")
+summary(dat.avg)
+```
+
+Lesional samples exhibit negative overall average correlations, whereas healthy samples generally exhibit positive correlations. Biological class membership must therefore be considered when identifying potential outliers.
+
+## 4.6 Identification of Potential Outlier Samples
+
+```{r}
+# Initialize within-class correlation vector
+dat.within <- numeric(ncol(dat))
+# Calculate average within-class correlations
+for(i in 1:ncol(dat)){
+same.class <- which(
+ann$Class==ann$Class[i])
+# Exclude self-correlation
+same.class <- same.class[same.class!=i]
+dat.within[i] <- mean(
+dat.cor[i,same.class]) }
+# Construct quality assessment table
+outlier.tab <- data.frame(
+Sample=ann$Sample,
+Patient=ann$Patient,
+Class=ann$Class,
+Mean=dat.mean,
+SD=dat.sd,
+Average.Correlation=dat.avg,
+Within.Class.Correlation=dat.within)
+# Lowest within-class correlations
+head(outlier.tab[order(dat.within),],10)
+# Highest standard deviations
+head(outlier.tab[
+order(dat.sd,decreasing=T),],10)
+# Lowest expression means
+head(outlier.tab[order(dat.mean),],5)
+# Identify isolated dendrogram branch
+dat.clust <- cutree(dat.hclust,k=2)
+table(dat.clust,ann$Class)
+small.clust <- which.min(table(dat.clust))
+outlier.tab[dat.clust==small.clust,]
+```
+
+The hierarchical clustering analysis identified a small cluster containing four non-lesional samples. GSM337287 exhibited the lowest expression mean and highest standard deviation across the entire dataset.
+
+## 4.7 Verification of Potential Outliers
+
+```{r}
+#| fig-width: 9
+#| fig-height: 6
+# Identify samples in isolated cluster
+suspect <- which(dat.clust==small.clust)
+# Display quality assessment results
+print(outlier.tab[suspect,],row.names=F)
+# Summarize within-class correlations
+tapply(dat.within,ann$Class,summary)
+# Create mean versus SD plot
+plot(
+dat.mean,dat.sd,
+type="n",
+xlab="Mean Expression",
+ylab="Standard Deviation",
+main="Sample Mean versus Standard Deviation")
+points(
+dat.mean,dat.sd,
+pch=21,
+bg=class.col[as.character(ann$Class)],
+col=1)
+# Highlight potential outliers
+points(
+dat.mean[suspect],
+dat.sd[suspect],
+pch=1,col="black",
+cex=1.8,lwd=2)
+text(
+dat.mean[suspect],
+dat.sd[suspect],
+labels=ann$Sample[suspect],
+pos=4,cex=0.7)
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+pt.bg=class.col,
+pch=21,
+cex=0.8,
+bg="white")
+```
+
+The mean versus standard deviation plot identifies GSM337287 as a prominent statistical outlier based on its expression mean, standard deviation, within-class correlation, and membership in an isolated hierarchical clustering branch.
+
+## 4.8 Outlier Removal
+
+```{r}
+# Identify outlier sample
+outlier <- which(ann$Sample=="GSM337287")
+ann[outlier,]
+# Remove outlier
+dat.clean <- dat[,-outlier]
+# Update sample annotation
+ann.clean <- ann[-outlier,]
+# Verify dimensions
+dim(dat.clean)
+# Verify sample alignment
+all(colnames(dat.clean)==ann.clean$Sample)
+# Examine class distribution
+table(ann.clean$Class)
+# Calculate remaining matched pairs
+length(intersect(
+ann.clean$Patient[ann.clean$Class=="PN"],
+ann.clean$Patient[ann.clean$Class=="PP"]))
+# Remove original expression matrix
+rm(dat)
+# Remove completed quality assessment objects
+rm(dat.cor,dat.hclust,dat.cv,
+dat.avg,dat.within,dat.clust)
+invisible(gc())
+# Save cleaned dataset
+save(
+dat.clean,ann.clean,class.col,outlier.tab,
+file="cleaned_expression_working.RData")
+```
+
+Following the exclusion of GSM337287, the expression matrix contains 54,675 probe sets and 179 samples, including 64 healthy, 57 non-lesional, and 58 lesional samples.
+
+A total of 57 complete matched psoriasis patient pairs remain. The exclusion is based on statistical quality assessment rather than confirmed technical failure.
+
+## 4.9 Expression Distribution After Outlier Removal
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+boxplot(
+dat.clean,
+col=class.col[as.character(ann.clean$Class)],
+outline=F,
+xaxt="n",
+main="Expression Distributions After Outlier Removal",
+xlab="Samples",
+ylab="Adjusted Expression Values")
+abline(h=0,col="grey",lty=2)
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+fill=class.col,
+cex=0.8,
+bg="white")
+invisible(gc())
+```
+
+The expression distributions remain approximately centered around zero. The unusually wide distribution associated with GSM337287 is no longer present.
+
+# 5. Expression and Noise Filtering
+
+## 5.1 Assessment of Probe-Level Variability
+
+The standard deviation of each probe set is calculated to identify potentially uninformative features.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+# Initialize standard deviation vector
+gene.sd <- numeric(nrow(dat.clean))
+# Process 2,000 probe sets at a time
+for(i in seq(1,nrow(dat.clean),by=2000)){
+idx <- i:min(i+1999,nrow(dat.clean))
+gene.sd[idx] <- apply(
+dat.clean[idx,],1,sd,na.rm=T) }
+names(gene.sd) <- rownames(dat.clean)
+# Summarize standard deviations
+summary(gene.sd)
+length(gene.sd)
+quantile(
+gene.sd,
+probs=c(0,0.10,0.25,0.50,0.75,0.90,1))
+# Plot standard deviation distribution
+hist(
+gene.sd,
+breaks=50,
+col="orange",
+border="black",
+main="Distribution of Probe-Level Standard Deviations",
+xlab="Standard Deviation",
+ylab="Frequency")
+invisible(gc())
+```
+
+The distribution is right-skewed, with a median standard deviation of 0.21621 and a first quartile of 0.15454.
+
+## 5.2 Low-Variability Filtering
+
+The first quartile of the standard deviation distribution is selected as the filtering threshold.
+
+Since the adjusted expression measurements are centered around zero, absolute expression intensity cannot be reliably inferred from these values. Therefore, variability filtering is used to remove relatively uninformative probe sets rather than claiming that these probe sets are necessarily expressed at low levels.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+# Define filtering threshold
+sd.cutoff <- quantile(gene.sd,0.25)
+sd.cutoff
+# Identify retained probe sets
+keep <- which(gene.sd>=sd.cutoff)
+# Filter expression matrix
+dat.filt <- dat.clean[keep,]
+# Original probe count
+nrow(dat.clean)
+# Removed probe count
+nrow(dat.clean)-nrow(dat.filt)
+# Retained probe count
+nrow(dat.filt)
+# Percentage retained
+100*nrow(dat.filt)/nrow(dat.clean)
+# Examine dimensions
+dim(dat.filt)
+# Plot standard deviation distribution
+hist(
+gene.sd,
+breaks=50,
+col="orange",
+border="black",
+main="Probe-Level Variability Filtering",
+xlab="Standard Deviation",
+ylab="Frequency")
+abline(v=sd.cutoff,
+col="red",lwd=2,lty=2)
+legend(
+"topright",
+legend=paste("SD cutoff =",
+round(sd.cutoff,4)),
+col="red",
+lwd=2,lty=2,
+bg="white")
+# Remove cleaned matrix from active memory
+rm(dat.clean)
+invisible(gc())
+```
+
+Following low-variability filtering, 13,669 probe sets were removed and 41,006 probe sets were retained, representing approximately 75% of the original features.
+
+# 6. Exploratory Data Analysis
+
+## 6.1 Covariance-Based Principal Component Analysis
+
+Principal component analysis is performed to reduce the dimensionality of the filtered expression matrix and examine the major sources of variation among samples.
+
+Covariance-based PCA is selected to preserve differences in expression variability among probe sets.
+
+```{r}
+invisible(gc())
+# Perform covariance-based PCA
+dat.pca <- prcomp(
+t(dat.filt),
+center=T,
+scale.=F,
+rank.=10)
+# Extract principal component scores
+dat.loads <- dat.pca$x[,1:3]
+# Examine principal component scores
+head(dat.loads)
+# Calculate percentage of explained variance
+dat.pca.var <- round(
+dat.pca$sdev^2/
+sum(dat.pca$sdev^2)*100,2)
+# Display variance explained
+dat.pca.var[1:10]
+# Calculate cumulative explained variance
+cumsum(dat.pca.var)[1:10]
+# Remove PCA object after extracting results
+rm(dat.pca)
+invisible(gc())
+```
+
+The first principal component explains 33.74% of the total expression variance, while the second principal component explains 9.53%. Together, the first two principal components explain approximately 43.27% of the total variance.
+
+## 6.2 PCA Scree Plot
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+plot(
+1:10,
+dat.pca.var[1:10],
+type="b",
+xlab="Number of Components",
+ylab="Percentage of Variance Explained",
+main="Scree Plot of Filtered Expression Data",
+pch=19,
+col="blue",
+xaxt="n",
+ylim=c(0,40))
+axis(1,at=1:10)
+text(
+1:10,
+dat.pca.var[1:10],
+labels=paste0(dat.pca.var[1:10],"%"),
+pos=3,cex=0.8)
+grid()
+```
+
+The scree plot demonstrates a substantial decrease in explained variance after the first principal component, followed by a gradual decline across subsequent components.
+
+## 6.3 Two-Dimensional PCA Visualization
+
+```{r}
+#| fig-width: 9
+#| fig-height: 6
+# Create empty PCA scatterplot
+plot(
+range(dat.loads[,1]),
+range(dat.loads[,2]),
+type="n",
+xlab=paste0("PC1 (",dat.pca.var[1],"%)"),
+ylab=paste0("PC2 (",dat.pca.var[2],"%)"),
+main="Exploratory PCA of Skin Expression Profiles")
+grid()
+# Plot healthy skin samples
+points(
+dat.loads[ann.clean$Class=="NN",1],
+dat.loads[ann.clean$Class=="NN",2],
+pch=21,bg="lightblue",col=1,cex=1.2)
+# Plot non-lesional skin samples
+points(
+dat.loads[ann.clean$Class=="PN",1],
+dat.loads[ann.clean$Class=="PN",2],
+pch=21,bg="orange",col=1,cex=1.2)
+# Plot lesional skin samples
+points(
+dat.loads[ann.clean$Class=="PP",1],
+dat.loads[ann.clean$Class=="PP",2],
+pch=21,bg="red",col=1,cex=1.2)
+abline(h=0,v=0,col="grey",lty=2)
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+pt.bg=class.col,
+pch=21,
+cex=0.8,
+bg="white")
+invisible(gc())
+```
+
+The exploratory PCA demonstrates substantial separation of lesional skin from healthy and non-lesional skin along PC1. Healthy and non-lesional samples exhibit considerable overlap, suggesting greater transcriptional similarity between these two classes.
+
+# 7. Statistical Assumption Assessment
+
+## 7.1 Assessment of Normality
+
+Normality is assessed using histograms, normal quantile-quantile plots, and the Shapiro-Wilk test.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+# Select representative probe set
+filt.sd <- gene.sd[keep]
+gene.index <- which.min(
+abs(filt.sd-median(filt.sd)))
+gene.name <- rownames(dat.filt)[gene.index]
+gene.name
+# Extract expression measurements
+genex <- as.numeric(dat.filt[gene.index,])
+# Arrange plots
+par(mfrow=c(2,3))
+# Generate histograms
+for(g in levels(ann.clean$Class)){
+hist(
+genex[ann.clean$Class==g],
+col=class.col[g],
+main=paste("Histogram:",g),
+xlab="Adjusted Expression",
+border="black") }
+# Generate normal Q-Q plots
+for(g in levels(ann.clean$Class)){
+qqnorm(
+genex[ann.clean$Class==g],
+main=paste("Q-Q Plot:",g),
+pch=21,
+bg=class.col[g])
+qqline(
+genex[ann.clean$Class==g],
+col="red",lwd=2) }
+par(mfrow=c(1,1))
+# Perform Shapiro-Wilk tests
+by(genex,ann.clean$Class,shapiro.test)
+invisible(gc())
+```
+
+The representative probe set 221345_at exhibited Shapiro-Wilk p-values greater than 0.05 across all three biological classes. Normality was not rejected for this representative probe set.
+
+## 7.2 Genome-Wide Normality Assessment
+
+The Shapiro-Wilk test is extended across all retained probe sets.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 5
+invisible(gc())
+# Define Shapiro-Wilk testing function
+shapiro.all.genes <- function(x){
+return(shapiro.test(x)$p.value) }
+# Initialize results matrix
+normality.p <- matrix(
+NA,
+nrow=nrow(dat.filt),
+ncol=3)
+colnames(normality.p) <- c("NN","PN","PP")
+rownames(normality.p) <- rownames(dat.filt)
+# Perform tests in batches
+for(g in colnames(normality.p)){
+for(i in seq(1,nrow(dat.filt),by=2000)){
+idx <- i:min(i+1999,nrow(dat.filt))
+normality.p[idx,g] <- apply(
+dat.filt[idx,ann.clean$Class==g],
+1,shapiro.all.genes)
+}
+invisible(gc()) }
+# Summarize p-values
+apply(normality.p,2,summary)
+# Count probe sets rejecting normality
+colSums(normality.p<0.05)
+# Calculate percentages
+round(colMeans(normality.p<0.05)*100,2)
+# Arrange histograms
+par(mfrow=c(1,3))
+for(g in colnames(normality.p)){
+hist(
+normality.p[,g],
+breaks=20,
+col=class.col[g],
+border="black",
+main=paste("Normality:",g),
+xlab="Shapiro-Wilk p-value")
+abline(v=0.05,
+col="black",lwd=2,lty=2) }
+par(mfrow=c(1,1))
+invisible(gc())
+```
+
+The genome-wide Shapiro-Wilk assessment identified departures from normality in 20.12% of healthy, 24.94% of non-lesional, and 17.30% of lesional probe-level expression distributions.
+
+These results indicate that normality cannot be assumed uniformly across all retained probe sets.
+
+## 7.3 Assessment of Variance Homogeneity
+
+Class-specific expression variances are calculated to investigate whether variability is comparable across the three biological classes.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 6
+invisible(gc())
+# Initialize variance matrix
+gene.var <- matrix(
+NA,
+nrow=nrow(dat.filt),
+ncol=3)
+colnames(gene.var) <- c("NN","PN","PP")
+rownames(gene.var) <- rownames(dat.filt)
+# Calculate variances in batches
+for(g in colnames(gene.var)){
+for(i in seq(1,nrow(dat.filt),by=2000)){
+idx <- i:min(i+1999,nrow(dat.filt))
+gene.var[idx,g] <- apply(
+dat.filt[idx,ann.clean$Class==g],
+1,var)
+}
+invisible(gc()) }
+# Summarize class-specific variances
+apply(gene.var,2,summary)
+# Compare variance distributions
+boxplot(
+gene.var,
+col=c("lightblue","orange","red"),
+names=c("NN","PN","PP"),
+outline=F,
+main="Probe-Level Variance Across Biological Classes",
+xlab="Biological Class",
+ylab="Expression Variance")
+# Calculate maximum-to-minimum variance ratios
+var.ratio <- apply(gene.var,1,max)/
+apply(gene.var,1,min)
+# Summarize variance ratios
+summary(var.ratio)
+# Count ratios greater than two
+sum(var.ratio>2,na.rm=T)
+# Calculate percentage
+mean(var.ratio>2,na.rm=T)*100
+# Remove completed statistical assessment objects
+rm(normality.p,gene.var,var.ratio)
+invisible(gc())
+```
+
+The median maximum-to-minimum variance ratio was 1.532, with 8,435 probe sets (20.57%) exhibiting variance ratios greater than two.
+
+Although the overall variance distributions were comparable, individual probe sets demonstrated substantial variance heterogeneity.
+
+The variance ratio threshold is used as a descriptive screening criterion rather than a formal statistical significance threshold. An ordinary independent-sample variance test would not account for the paired PN and PP observations. The class-wise normality tests are descriptive and are not direct tests of the fitted model residuals.
+
+## 7.4 Selection of Differential Expression Method
+
+The limma package is selected for differential expression analysis because it supports linear modeling of high-dimensional microarray expression data and empirical Bayes moderation of probe-level variance estimates.
+
+The experimental design includes three biological classes and repeated observations from psoriasis patients. Therefore, patient-level blocking is incorporated to account for correlations between lesional and non-lesional samples from the same individual.
+
+Ordinary one-way ANOVA is not selected because its independence assumption is violated by the paired experimental design.
+
+The analysis will investigate three biological comparisons:
+
+- Lesional versus healthy skin (PP versus NN).
+- Non-lesional versus healthy skin (PN versus NN).
+- Lesional versus non-lesional skin (PP versus PN).
+
+A moderated F-test will assess overall differential expression across the three biological classes. Multiple hypothesis testing will be addressed using the Benjamini-Hochberg false discovery rate correction.
+
+Empirical Bayes moderation improves variance estimation but does not automatically eliminate departures from normality or class-specific variance heterogeneity.
+
+# 8. Differential Expression Analysis
+
+## 8.1 Construction of the Experimental Design
+
+```{r}
+# Verify sample alignment
+stopifnot(
+all(colnames(dat.filt)==ann.clean$Sample))
+invisible(gc())
+# Load limma package
+library(limma)
+# Construct design matrix
+design <- model.matrix(~0+ann.clean$Class)
+# Assign biological class names
+colnames(design) <- levels(ann.clean$Class)
+# Examine design matrix
+head(design)
+# Examine dimensions
+dim(design)
+# Verify sample counts
+colSums(design)
+# Define patient blocking variable
+patient.block <- factor(ann.clean$Patient)
+# Calculate number of unique patients
+length(unique(patient.block))
+# Examine repeated patient observations
+table(table(patient.block))
+```
+
+## 8.2 Estimation of Within-Patient Correlation
+
+The lesional and non-lesional skin samples obtained from the same psoriasis patients represent repeated biological observations. The duplicateCorrelation function from the limma package is used to estimate the consensus within-patient correlation before fitting the linear model.
+
+```{r}
+# Set seed for reproducibility
+set.seed(123)
+# Select representative probe sets
+cor.idx <- sample(
+seq_len(nrow(dat.filt)),
+size=5000,
+replace=F)
+# Estimate within-patient correlation
+cor.fit <- duplicateCorrelation(
+dat.filt[cor.idx,],
+design,
+block=patient.block)
+# Display consensus correlation
+cor.fit$consensus.correlation
+# Save consensus correlation
+consensus.cor <- cor.fit$consensus.correlation
+# Remove temporary correlation objects
+rm(cor.fit,cor.idx)
+invisible(gc())
+```
+
+The correlation was estimated from a reproducible random subset of 5,000 retained probe sets and applied to all 41,006 tested probe sets. The estimated consensus within-patient correlation was 0.2433, indicating a positive association between repeated observations obtained from the same individual. This correlation is incorporated into the subsequent linear model to account for the paired experimental design.
+
+## 8.3 Fitting the Linear Model
+
+The lmFit function from the limma package is used to fit a linear model to each retained probe set. Patient-level blocking and the estimated consensus correlation are incorporated into the model to account for repeated biological observations.
+
+```{r}
+# Load limma package
+library(limma)
+invisible(gc())
+# Fit linear model with patient-level blocking
+fit <- lmFit(
+dat.filt,
+design,
+block=patient.block,
+correlation=consensus.cor)
+# Examine coefficient matrix dimensions
+dim(fit$coefficients)
+# Display first six probe-level coefficients
+head(fit$coefficients)
+# Summarize residual standard deviations
+summary(fit$sigma)
+# Examine residual degrees of freedom
+summary(fit$df.residual)
+invisible(gc())
+```
+
+The patient-blocked linear model was successfully fitted to all 41,006 retained probe sets. The median residual standard deviation was 0.23064, and all probe sets exhibited 176 residual degrees of freedom.
+
+## 8.4 Construction of Biological Contrasts and Empirical Bayes Moderation
+
+Three biological contrasts are constructed to investigate differential expression between healthy, non-lesional, and lesional skin samples.
+
+```{r}
+# Load limma package
+library(limma)
+invisible(gc())
+# Define biological contrasts
+contrast.matrix <- makeContrasts(
+PP_vs_NN = PP-NN,
+PN_vs_NN = PN-NN,
+PP_vs_PN = PP-PN,
+levels=design)
+# Display contrast matrix
+contrast.matrix
+# Fit biological contrasts
+fit.contrast <- contrasts.fit(
+fit,contrast.matrix)
+# Apply empirical Bayes moderation
+fit.contrast <- eBayes(fit.contrast)
+# Examine estimated expression differences
+head(fit.contrast$coefficients)
+# Examine moderated t-statistics
+head(fit.contrast$t)
+# Examine raw p-values
+head(fit.contrast$p.value)
+# Summarize raw p-values
+apply(fit.contrast$p.value,2,summary)
+invisible(gc())
+```
+
+The preliminary differential expression results indicate stronger transcriptional differences in comparisons involving lesional skin. The comparison between healthy and non-lesional skin exhibits a substantially higher median raw p-value, consistent with the exploratory PCA findings.
+
+### Pairwise multiple-testing correction
+
+BH correction is applied separately across all tested probe sets for each contrast. The PN versus NN contrast directly addresses the second research objective. Differences are on the adjusted log-expression scale.
+
+```{r}
+pair.adj <- apply(fit.contrast$p.value,2,p.adjust,method="BH")
+pair.summary <- data.frame(
+  Contrast=colnames(pair.adj),
+  Tested=nrow(pair.adj),
+  Significant=colSums(pair.adj<0.05),
+  Positive=colSums(pair.adj<0.05 & fit.contrast$coefficients>0),
+  Negative=colSums(pair.adj<0.05 & fit.contrast$coefficients<0))
+print(pair.summary,row.names=FALSE)
+pn.results <- data.frame(Probe=rownames(pair.adj),
+  Difference=fit.contrast$coefficients[,"PN_vs_NN"],
+  Adjusted.P.Value=pair.adj[,"PN_vs_NN"])
+head(pn.results[order(pn.results$Adjusted.P.Value),],10)
+```
+
+The PN versus NN comparison identified `r pair.summary$Significant[pair.summary$Contrast=="PN_vs_NN"]` significant probe sets at a contrast-specific FDR threshold of 0.05. This is a probe-level association analysis, not a demonstration of causal disease mechanisms.
+
+## 8.5 Overall Moderated F-Test and Multiple-Testing Correction
+
+An overall moderated F-test is performed to identify probe sets exhibiting differential expression among the three biological classes. Two linearly independent contrasts are used to represent the overall differences among the three classes.
+
+The Benjamini-Hochberg method is applied to control the false discovery rate across the 41,006 tested probe sets.
+
+```{r}
+library(limma)
+invisible(gc())
+# Define two independent contrasts
+overall.contrasts <- makeContrasts(
+PP_vs_NN = PP-NN,
+PN_vs_NN = PN-NN,
+levels=design)
+# Fit independent contrasts
+fit.overall <- contrasts.fit(
+fit,overall.contrasts)
+# Apply empirical Bayes moderation
+fit.overall <- eBayes(fit.overall)
+# Extract moderated F-statistics
+gene.F <- fit.overall$F
+# Extract raw p-values
+gene.p <- fit.overall$F.p.value
+# Apply Benjamini-Hochberg correction
+gene.adj <- p.adjust(gene.p,method="BH")
+# Construct differential expression results table
+de.results <- data.frame(
+Probe=rownames(fit.overall$coefficients),
+F.Statistic=gene.F,
+P.Value=gene.p,
+Adjusted.P.Value=gene.adj)
+# Summarize moderated F-statistics
+summary(gene.F)
+# Summarize raw p-values
+summary(gene.p)
+# Summarize adjusted p-values
+summary(gene.adj)
+# Number of tested probe sets
+length(gene.p)
+# Number significant before correction
+sum(gene.p < 0.05)
+# Number significant after BH correction
+sum(gene.adj < 0.05)
+# Number significant at stricter thresholds
+sum(gene.adj < 0.01)
+sum(gene.adj < 0.001)
+# Display ten most significant probe sets
+head(de.results[order(gene.adj),],10)
+# Remove temporary fitted model
+rm(fit.overall)
+invisible(gc())
+```
+
+The overall moderated F-test identified 32,840 probe sets with raw p-values below 0.05. Following Benjamini-Hochberg correction, 32,306 probe sets remained statistically significant at an FDR threshold of 0.05, representing 78.78% of the tested features.
+
+## 8.6 Visualization of Raw and Adjusted P-Values
+
+Histograms are generated to examine the distribution of statistical significance before and after multiple-testing correction.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 5
+# Arrange histograms
+par(mfrow=c(1,2))
+# Raw p-value distribution
+hist(gene.p,
+breaks=50,
+col="lightblue",
+border="black",
+main="Raw P-Value Distribution",
+xlab="Raw P-Value",
+ylab="Frequency")
+abline(v=0.05,col="red",lwd=2,lty=2)
+# Adjusted p-value distribution
+hist(gene.adj,
+breaks=50,
+col="orange",
+border="black",
+main="BH-Adjusted P-Value Distribution",
+xlab="Adjusted P-Value",
+ylab="Frequency")
+abline(v=0.05,col="red",lwd=2,lty=2)
+# Reset graphical layout
+par(mfrow=c(1,1))
+invisible(gc())
+```
+
+## 8.7 Effect of Multiple-Testing Correction
+
+Raw and adjusted p-values are compared to examine the effect of Benjamini-Hochberg correction on statistical significance.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 6
+# Order probe sets by raw p-value
+p.order <- order(gene.p)
+# Sort raw and adjusted p-values
+raw.sorted <- gene.p[p.order]
+adj.sorted <- gene.adj[p.order]
+# Plot sorted raw p-values
+plot(seq_along(raw.sorted),
+raw.sorted,
+type="l",
+col="red",
+lwd=2,
+ylim=c(0,1),
+xlab="Ranked Probe Sets",
+ylab="P-Value",
+main="Effect of Multiple-Testing Correction")
+# Add adjusted p-values
+lines(seq_along(adj.sorted),
+adj.sorted,
+col="blue",
+lwd=2)
+# Add significance threshold
+abline(h=0.05,col="black",lty=2)
+# Add legend
+legend("topleft",
+legend=c("Raw P-Values",
+"BH-Adjusted P-Values",
+"Significance Threshold"),
+col=c("red","blue","black"),
+lty=c(1,1,2),
+lwd=2,
+cex=0.8,
+bg="white")
+grid()
+# Remove temporary plotting objects
+rm(p.order,raw.sorted,adj.sorted)
+invisible(gc())
+```
+
+The raw and adjusted p-value distributions demonstrate a substantial concentration of values near zero. Following Benjamini-Hochberg correction, 534 initially significant probe sets no longer satisfy the significance threshold of 0.05. Nevertheless, widespread differential expression remains evident.
+
+## 8.8 Differential Feature Selection
+
+Probe sets are initially screened using an FDR threshold of 0.05 and subsequently ranked according to their moderated F-statistics. The 1,000 highest-ranked significant probe sets are retained for confirmatory exploratory analysis.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 6
+invisible(gc())
+# Define statistical significance threshold
+fdr.cutoff <- 0.05
+# Identify significant probe sets
+sig.results <- de.results[
+de.results$Adjusted.P.Value < fdr.cutoff,]
+# Rank significant probe sets by F-statistic
+sig.results <- sig.results[
+order(sig.results$F.Statistic,
+decreasing=T),]
+# Select the 1,000 highest-ranked probe sets
+n.features <- 1000
+selected.results <- head(
+sig.results,n.features)
+# Display number of significant probe sets
+nrow(sig.results)
+# Display number of selected probe sets
+nrow(selected.results)
+# Examine ten highest-ranked probe sets
+head(selected.results,10)
+# Examine retained F-statistic range
+range(selected.results$F.Statistic)
+# Examine retained adjusted p-value range
+range(selected.results$Adjusted.P.Value)
+# Determine effective F-statistic threshold
+F.cutoff <- min(selected.results$F.Statistic)
+F.cutoff
+# Subset expression matrix
+dat.selected <- dat.filt[
+selected.results$Probe,]
+# Examine selected matrix dimensions
+dim(dat.selected)
+# Calculate percentage retained
+100*nrow(dat.selected)/nrow(dat.filt)
+# Histogram of retained feature scores
+hist(selected.results$F.Statistic,
+breaks=30,
+col="orange",
+border="black",
+main="Distribution of Selected Feature Scores",
+xlab="Moderated F-Statistic",
+ylab="Frequency")
+# Add selection threshold
+abline(v=F.cutoff,
+col="red",lwd=2,lty=2)
+# Add threshold legend
+legend("topright",
+legend=paste("Minimum F-statistic =",
+round(F.cutoff,2)),
+col="red",
+lwd=2,
+lty=2,
+cex=0.8,
+bg="white")
+# Remove temporary results
+rm(sig.results)
+invisible(gc())
+```
+
+The 1,000 highest-ranked probe sets exhibited moderated F-statistics ranging from 215.493 to 2234.973 and adjusted p-values ranging from 1.043836e-123 to 5.398674e-47.
+
+The selected features represent 2.44% of the tested probe sets, achieving a dimensionality reduction of 97.56%. The distribution of retained F-statistics is right-skewed, indicating that a subset of selected features exhibits exceptionally strong differential expression.
+
+# 9. Confirmatory Data Analysis
+
+## 9.1 Covariance-Based PCA After Feature Selection
+
+Covariance-based principal component analysis is repeated using the 1,000 selected probe sets to investigate whether differential feature selection improves the visual separation of the three biological classes.
+
+```{r}
+invisible(gc())
+# Perform covariance-based PCA
+selected.pca <- prcomp(
+t(dat.selected),
+center=T,
+scale.=F,
+rank.=10)
+# Extract principal component scores
+selected.loads <- selected.pca$x[,1:3]
+# Examine principal component scores
+head(selected.loads)
+# Calculate percentage of explained variance
+selected.pca.var <- round(
+selected.pca$sdev^2/
+sum(selected.pca$sdev^2)*100,2)
+# Display variance explained
+selected.pca.var[1:10]
+# Calculate cumulative explained variance
+cumsum(selected.pca.var)[1:10]
+# Compare first two principal components
+pca.comparison <- data.frame(
+Analysis=c("Before Feature Selection",
+"After Feature Selection"),
+PC1=c(33.74,selected.pca.var[1]),
+PC2=c(9.53,selected.pca.var[2]),
+Cumulative=c(43.27,
+sum(selected.pca.var[1:2])))
+pca.comparison
+# Remove temporary PCA object
+rm(selected.pca)
+invisible(gc())
+```
+
+## 9.2 Confirmatory PCA Scree Plot
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+# Plot explained variance
+plot(
+1:10,
+selected.pca.var[1:10],
+type="b",
+xlab="Number of Components",
+ylab="Percentage of Variance Explained",
+main="Scree Plot After Feature Selection",
+pch=19,
+col="blue",
+xaxt="n",
+ylim=c(0,max(selected.pca.var[1:10])+10))
+# Add component numbers
+axis(1,at=1:10)
+# Add percentage labels
+text(
+1:10,
+selected.pca.var[1:10],
+labels=paste0(selected.pca.var[1:10],"%"),
+pos=3,
+cex=0.8)
+grid()
+```
+
+## 9.3 Two-Dimensional Confirmatory PCA
+
+```{r}
+#| fig-width: 9
+#| fig-height: 6
+# Create empty PCA scatterplot
+plot(
+range(selected.loads[,1]),
+range(selected.loads[,2]),
+type="n",
+xlab=paste0("PC1 (",
+selected.pca.var[1],"%)"),
+ylab=paste0("PC2 (",
+selected.pca.var[2],"%)"),
+main="Confirmatory PCA After Feature Selection")
+grid()
+# Plot healthy skin samples
+points(
+selected.loads[ann.clean$Class=="NN",1],
+selected.loads[ann.clean$Class=="NN",2],
+pch=21,bg="lightblue",col=1,cex=1.2)
+# Plot non-lesional skin samples
+points(
+selected.loads[ann.clean$Class=="PN",1],
+selected.loads[ann.clean$Class=="PN",2],
+pch=21,bg="orange",col=1,cex=1.2)
+# Plot lesional skin samples
+points(
+selected.loads[ann.clean$Class=="PP",1],
+selected.loads[ann.clean$Class=="PP",2],
+pch=21,bg="red",col=1,cex=1.2)
+# Add reference lines
+abline(h=0,v=0,col="grey",lty=2)
+# Add class legend
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+pt.bg=class.col,
+pch=21,
+cex=0.8,
+bg="white")
+invisible(gc())
+```
+
+Following differential feature selection, the variance explained by PC1 increased from 33.74% to 84.82%. The cumulative variance explained by the first two principal components increased from 43.27% to 86.50%.
+
+Lesional skin samples demonstrate substantial separation from healthy and non-lesional skin samples. Healthy and non-lesional samples continue to exhibit considerable overlap, although several non-lesional samples display expression profiles closer to lesional skin.
+
+Because differential feature selection incorporates biological class information, this visualization represents confirmatory exploration rather than independent classification validation.
+
+## 9.4 Confirmatory Pearson Correlation Heatmap
+
+Pearson correlation analysis is repeated using the 1,000 selected probe sets to investigate whether differential feature selection enhances class-specific expression patterns.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 9
+library(gplots)
+invisible(gc())
+# Calculate sample correlation matrix
+selected.cor <- cor(
+dat.selected,
+use="pairwise.complete.obs")
+# Examine matrix dimensions
+dim(selected.cor)
+# Summarize correlations between distinct samples
+summary(selected.cor[upper.tri(selected.cor)])
+# Calculate class boundaries
+class.count.selected <- table(ann.clean$Class)
+class.boundaries <- (
+cumsum(class.count.selected)-0.5)/
+(ncol(dat.selected)-1)
+# Calculate class label positions
+class.centers <- (
+cumsum(class.count.selected)-
+class.count.selected/2-0.5)/
+(ncol(dat.selected)-1)
+# Set plot layout
+layout(matrix(
+c(1,1,1,1,1,1,1,1,2,2),
+5,2,byrow=T))
+par(oma=c(3,3,1,1))
+# Define color panel
+cx <- colorpanel(25,"blue","white","red")
+# Define correlation legend
+leg <- seq(-1,1,length=25)
+# Generate correlation heatmap
+par(mar=c(4,4,4,2))
+image(
+selected.cor,
+main="Pearson Correlation After Feature Selection",
+axes=F,
+col=cx,
+zlim=c(-1,1))
+# Add biological class labels
+axis(1,
+at=class.centers,
+labels=names(class.count.selected))
+axis(2,
+at=class.centers,
+labels=names(class.count.selected),
+las=2)
+# Separate biological classes
+abline(
+v=class.boundaries[1:2],
+col="black",lwd=1)
+abline(
+h=class.boundaries[1:2],
+col="black",lwd=1)
+# Plot correlation color legend
+par(mar=c(4,4,1,2))
+image(
+as.matrix(leg),
+col=cx,
+axes=F,
+zlim=c(-1,1))
+axis(1,
+at=seq(0,1,length=5),
+labels=seq(-1,1,length=5))
+mtext("Pearson Correlation",
+side=1,line=2)
+# Reset graphical layout
+layout(1)
+par(oma=c(0,0,0,0))
+par(mar=c(5,4,4,2)+0.1)
+invisible(gc())
+```
+
+Following differential feature selection, Pearson correlations between distinct samples ranged from -0.90703 to 0.96757, with a median correlation of 0.56194.
+
+The correlation heatmap demonstrates stronger class-associated expression patterns compared with the original exploratory heatmap. Lesional samples exhibit predominantly negative correlations with healthy and non-lesional samples, whereas healthy and non-lesional samples exhibit predominantly positive correlations with one another.
+
+## 9.5 Confirmatory Hierarchical Clustering
+
+Hierarchical clustering is performed using the 1,000 selected probe sets to assess whether samples naturally group according to their biological classifications.
+
+Euclidean distance and complete linkage are retained from the original exploratory clustering analysis to ensure methodological consistency.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+invisible(gc())
+# Transpose selected expression matrix
+selected.t <- t(dat.selected)
+# Calculate Euclidean distances
+selected.dist <- dist(selected.t)
+# Remove temporary matrix
+rm(selected.t)
+# Perform hierarchical clustering
+selected.hclust <- hclust(
+selected.dist,
+method="complete")
+# Remove temporary distance object
+rm(selected.dist)
+# Adjust plot margins
+par(mar=c(5,5,4,2))
+# Plot hierarchical clustering dendrogram
+plot(
+selected.hclust,
+labels=F,
+main="Hierarchical Clustering After Feature Selection",
+xlab="Samples",
+ylab="Euclidean Distance",
+sub="",
+hang=-1)
+# Add biological class markers
+points(
+1:ncol(dat.selected),
+rep(0,ncol(dat.selected)),
+pch=15,
+col=class.col[as.character(
+ann.clean$Class[selected.hclust$order])],
+cex=0.8,
+xpd=T)
+# Add class legend
+legend(
+"topright",
+legend=c("Healthy (NN)",
+"Non-lesional (PN)",
+"Lesional (PP)"),
+col=class.col,
+pch=15,
+cex=0.8,
+bg="white")
+# Highlight three hierarchical clusters
+rect.hclust(
+selected.hclust,
+k=3,
+border="grey40")
+invisible(gc())
+```
+
+## 9.6 Assessment of Cluster Membership
+
+The hierarchical dendrogram is divided into three clusters corresponding to the number of biological classes. Cluster membership is compared with the actual biological classifications.
+
+```{r}
+# Extract three clusters
+selected.clust <- cutree(
+selected.hclust,k=3)
+# Examine cluster sizes
+table(selected.clust)
+# Compare clusters with actual classes
+cluster.table <- table(
+Cluster=selected.clust,
+Actual.Class=ann.clean$Class)
+cluster.table
+# Calculate percentage composition of each cluster
+round(
+prop.table(cluster.table,margin=1)*100,
+2)
+# Calculate cluster purity
+cluster.purity <- sum(
+apply(cluster.table,1,max))/
+sum(cluster.table)
+cluster.purity
+# Express purity as a percentage
+100*cluster.purity
+invisible(gc())
+```
+
+The hierarchical clustering analysis identified three clusters with an overall cluster purity of 68.16%. All healthy samples and 55 of the 57 non-lesional samples belonged to the same cluster. The remaining two non-lesional samples clustered with lesional samples.
+
+These findings support the PCA and correlation analyses, demonstrating substantial transcriptional differences between lesional and healthy skin, while non-lesional skin exhibits greater similarity to healthy skin.
+
+# 10. Classification Modeling
+
+## 10.1 Patient-Level Training and Testing Partition
+
+Supervised classification is performed to evaluate whether gene expression profiles can distinguish the three biological classes.
+
+To prevent patient-level data leakage, samples obtained from the same individual are assigned exclusively to either the training or testing dataset.
+
+Approximately 70% of individuals are assigned to the training dataset and 30% to the testing dataset, with stratification according to healthy or psoriasis patient status.
+
+```{r}
+# Recover original cleaned expression data
+if(!exists("dat.clean")){
+load("cleaned_expression_working.RData") }
+# Remove large objects from completed analyses
+old.objects <- intersect(
+ls(),
+c("dat.filt","fit","fit.contrast",
+"selected.cor","dat.selected"))
+rm(list=old.objects)
+invisible(gc())
+# Set seed for reproducibility
+set.seed(123)
+# Identify healthy individuals
+healthy.patients <- unique(
+ann.clean$Patient[ann.clean$Class=="NN"])
+# Identify psoriasis patients
+psoriasis.patients <- unique(
+ann.clean$Patient[ann.clean$Class!="NN"])
+# Select training individuals
+train.healthy <- sample(
+healthy.patients,
+size=floor(0.7*length(healthy.patients)))
+train.psoriasis <- sample(
+psoriasis.patients,
+size=floor(0.7*length(psoriasis.patients)))
+# Combine training patient identifiers
+train.patients <- c(
+train.healthy,train.psoriasis)
+# Identify training and testing samples
+train.idx <- which(
+ann.clean$Patient %in% train.patients)
+test.idx <- which(
+!ann.clean$Patient %in% train.patients)
+# Construct sample annotations
+ann.train <- ann.clean[train.idx,]
+ann.test <- ann.clean[test.idx,]
+# Examine training class distribution
+table(ann.train$Class)
+# Examine testing class distribution
+table(ann.test$Class)
+# Number of training individuals
+length(unique(ann.train$Patient))
+# Number of testing individuals
+length(unique(ann.test$Patient))
+# Verify absence of patient overlap
+intersect(
+ann.train$Patient,
+ann.test$Patient)
+# Confirm patient independence
+stopifnot(length(intersect(
+ann.train$Patient,
+ann.test$Patient))==0)
+# Verify all samples are accounted for
+length(train.idx)+length(test.idx)
+invisible(gc())
+```
+
+The patient-level partition resulted in 123 training samples from 84 individuals and 56 testing samples from 38 individuals. No individuals were shared between the training and testing datasets, ensuring that paired observations remained within the same partition.
+
+## 10.2 Training-Only Variability Filtering
+
+Probe-level variability filtering is repeated using only the training samples to prevent information from the testing dataset from influencing feature selection.
+
+The first quartile of the training-specific standard deviation distribution is used as the filtering threshold, consistent with the original exploratory analysis.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+# Recover cleaned expression data if necessary
+if(!exists("dat.clean")){
+load("cleaned_expression_working.RData") }
+invisible(gc())
+# Initialize training standard deviation vector
+train.sd <- numeric(nrow(dat.clean))
+# Calculate training-specific SD in batches
+for(i in seq(1,nrow(dat.clean),by=2000)){
+idx <- i:min(i+1999,nrow(dat.clean))
+train.sd[idx] <- apply(
+dat.clean[idx,train.idx],
+1,sd,na.rm=T) }
+names(train.sd) <- rownames(dat.clean)
+# Summarize training-specific variability
+summary(train.sd)
+# Define training-specific filtering threshold
+train.sd.cutoff <- quantile(train.sd,0.25)
+train.sd.cutoff
+# Identify retained probe sets
+train.keep <- which(
+train.sd>=train.sd.cutoff)
+# Number of original probe sets
+length(train.sd)
+# Number of removed probe sets
+length(train.sd)-length(train.keep)
+# Number of retained probe sets
+length(train.keep)
+# Construct filtered training expression matrix
+dat.train.filt <- dat.clean[
+train.keep,train.idx]
+# Examine dimensions
+dim(dat.train.filt)
+# Verify sample alignment
+stopifnot(
+all(colnames(dat.train.filt)==ann.train$Sample))
+# Plot training-specific variability
+hist(
+train.sd,
+breaks=50,
+col="orange",
+border="black",
+main="Training-Only Variability Filtering",
+xlab="Standard Deviation",
+ylab="Frequency")
+# Add filtering threshold
+abline(
+v=train.sd.cutoff,
+col="red",lwd=2,lty=2)
+legend(
+"topright",
+legend=paste("SD cutoff =",
+round(train.sd.cutoff,4)),
+col="red",
+lwd=2,lty=2,
+cex=0.8,
+bg="white")
+# Remove original cleaned matrix from memory
+rm(dat.clean)
+invisible(gc())
+```
+
+Training-only variability filtering resulted in a standard deviation threshold of 0.1553379. A total of 13,669 probe sets were removed, leaving 41,006 probe sets across 123 training samples.
+
+## 10.3 Training-Only Differential Expression Analysis
+
+Differential expression analysis is repeated using only the training dataset. Patient-level blocking, empirical Bayes moderation, and Benjamini-Hochberg correction are retained to ensure consistency with the original differential expression methodology.
+
+```{r}
+library(limma)
+invisible(gc())
+# Construct training design matrix
+train.design <- model.matrix(
+~0+ann.train$Class)
+colnames(train.design) <- levels(
+ann.train$Class)
+# Define patient blocking variable
+train.block <- factor(ann.train$Patient)
+# Examine experimental design
+dim(train.design)
+colSums(train.design)
+table(table(train.block))
+# Estimate training-specific patient correlation
+set.seed(123)
+train.cor.idx <- sample(
+seq_len(nrow(dat.train.filt)),
+size=5000,
+replace=F)
+train.cor.fit <- duplicateCorrelation(
+dat.train.filt[train.cor.idx,],
+train.design,
+block=train.block)
+# Extract consensus correlation
+train.consensus <- train.cor.fit$consensus.correlation
+train.consensus
+# Remove temporary objects
+rm(train.cor.fit,train.cor.idx)
+invisible(gc())
+# Fit patient-blocked linear model
+train.fit <- lmFit(
+dat.train.filt,
+train.design,
+block=train.block,
+correlation=train.consensus)
+# Define independent biological contrasts
+train.contrasts <- makeContrasts(
+PP_vs_NN=PP-NN,
+PN_vs_NN=PN-NN,
+levels=train.design)
+# Fit contrasts
+train.fit <- contrasts.fit(
+train.fit,train.contrasts)
+# Perform empirical Bayes moderation
+train.fit <- eBayes(train.fit)
+# Extract moderated F-statistics
+train.F <- train.fit$F
+# Extract raw p-values
+train.p <- train.fit$F.p.value
+# Apply BH correction
+train.adj <- p.adjust(
+train.p,method="BH")
+# Construct training results table
+train.de <- data.frame(
+Probe=rownames(train.fit$coefficients),
+F.Statistic=train.F,
+P.Value=train.p,
+Adjusted.P.Value=train.adj)
+# Summarize statistical results
+summary(train.F)
+summary(train.p)
+summary(train.adj)
+# Number of tested probe sets
+nrow(train.de)
+# Number of significant probe sets
+sum(train.adj < 0.05)
+# Display ten most significant probe sets
+head(train.de[order(train.adj),],10)
+# Remove large fitted model
+rm(train.fit)
+invisible(gc())
+```
+
+Training-only differential expression analysis identified 28,143 statistically significant probe sets following Benjamini-Hochberg correction, representing 68.63% of the tested features. The estimated consensus within-patient correlation was 0.2327947.
+
+## 10.4 Training-Only Differential Feature Selection
+
+The 1,000 highest-ranked statistically significant training probe sets are selected according to their moderated F-statistics. The same probe identifiers are subsequently extracted from the testing dataset without using testing class labels for feature selection.
+
+```{r}
+invisible(gc())
+# Identify significant training probe sets
+train.sig <- train.de[
+train.de$Adjusted.P.Value < 0.05,]
+# Rank by moderated F-statistic
+train.sig <- train.sig[
+order(train.sig$F.Statistic,
+decreasing=T),]
+# Select top 1,000 probe sets
+train.selected <- head(train.sig,1000)
+# Extract selected probe identifiers
+selected.probes <- train.selected$Probe
+# Number of selected features
+length(selected.probes)
+# Examine statistical score ranges
+range(train.selected$F.Statistic)
+range(train.selected$Adjusted.P.Value)
+# Display top ten training features
+head(train.selected,10)
+# Construct selected training matrix
+dat.train.selected <- dat.train.filt[
+selected.probes,]
+# Remove large filtered training matrix
+rm(dat.train.filt,train.sig)
+invisible(gc())
+# Recover cleaned expression matrix
+if(!exists("dat.clean")){
+load("cleaned_expression_working.RData") }
+# Extract identical features from testing samples
+dat.test.selected <- dat.clean[
+selected.probes,test.idx]
+# Remove large cleaned matrix
+rm(dat.clean)
+invisible(gc())
+# Examine matrix dimensions
+dim(dat.train.selected)
+dim(dat.test.selected)
+# Verify identical feature ordering
+identical(
+rownames(dat.train.selected),
+rownames(dat.test.selected))
+# Verify sample alignment
+stopifnot(
+identical(
+rownames(dat.train.selected),
+rownames(dat.test.selected)),
+all(colnames(dat.train.selected)==ann.train$Sample),
+all(colnames(dat.test.selected)==ann.test$Sample))
+invisible(gc())
+```
+
+## 10.5 Training-Based Principal Component Projection
+
+Covariance-based PCA is fitted exclusively to the selected training expression profiles. Testing samples are subsequently projected using the training-derived centering values and principal component loadings.
+
+This ensures that testing observations do not influence the construction of the principal component space.
+
+```{r}
+invisible(gc())
+# Fit PCA using training samples only
+train.pca <- prcomp(
+t(dat.train.selected),
+center=T,
+scale.=F,
+rank.=10)
+# Extract training principal component scores
+train.scores <- train.pca$x[,1:10,
+drop=F]
+# Project testing samples into training PCA space
+test.scores <- predict(
+train.pca,
+newdata=t(dat.test.selected))
+test.scores <- test.scores[,1:10,
+drop=F]
+# Calculate training variance explained
+train.pca.var <- round(
+train.pca$sdev^2/
+sum(train.pca$sdev^2)*100,2)
+# Display explained variance
+train.pca.var[1:10]
+# Display cumulative explained variance
+cumsum(train.pca.var)[1:10]
+# Examine training and testing dimensions
+dim(train.scores)
+dim(test.scores)
+# Display first six training scores
+head(train.scores[,1:3])
+# Display first six testing scores
+head(test.scores[,1:3])
+invisible(gc())
+```
+
+The training-derived PCA explained 84.35% of the variance through the first principal component and 92.29% through the first ten principal components. Testing samples were projected into the training-derived principal component space without independently fitting PCA.
+
+## 10.6 Patient-Grouped Cross-Validation
+
+Five-fold cross-validation is established within the training dataset to support classifier selection and evaluation.
+
+The caret package provides a standardized framework for classification model development, resampling, and performance assessment. Cross-validation folds are constructed at the patient level to ensure that paired biological observations remain together.
+
+```{r}
+library(caret)
+library(MASS)
+invisible(gc())
+# Set seed for reproducibility
+set.seed(123)
+# Construct patient-level annotation
+cv.patients <- unique(data.frame(
+Patient=ann.train$Patient,
+Status=ifelse(
+ann.train$Class=="NN",
+"Healthy","Psoriasis")))
+# Create stratified patient-level folds
+patient.folds <- createFolds(
+factor(cv.patients$Status),
+k=5,
+list=T,
+returnTrain=F)
+# Convert patient folds into sample indices
+cv.test <- lapply(patient.folds,function(x){
+which(ann.train$Patient %in%
+cv.patients$Patient[x]) })
+# Construct corresponding training indices
+cv.train <- lapply(cv.test,function(x){
+setdiff(seq_len(nrow(ann.train)),x) })
+# Examine fold composition
+fold.summary <- do.call(rbind,
+lapply(seq_along(cv.test),function(i){
+data.frame(
+Fold=i,
+Training.Samples=length(cv.train[[i]]),
+Validation.Samples=length(cv.test[[i]]),
+NN=sum(ann.train$Class[cv.test[[i]]]=="NN"),
+PN=sum(ann.train$Class[cv.test[[i]]]=="PN"),
+PP=sum(ann.train$Class[cv.test[[i]]]=="PP"),
+Patient.Overlap=length(intersect(
+ann.train$Patient[cv.train[[i]]],
+ann.train$Patient[cv.test[[i]]]))
+)
+}))
+fold.summary
+# Verify patient independence
+stopifnot(all(fold.summary$Patient.Overlap==0))
+# Verify each training sample is validated once
+stopifnot(identical(
+sort(unlist(cv.test,use.names=F)),
+seq_len(nrow(ann.train))))
+invisible(gc())
+```
+
+Five patient-stratified cross-validation folds were successfully constructed. Each validation fold contained 24 or 25 samples, with comparable representation of the three biological classes. No patients were shared between the training and validation partitions within any fold.
+
+## 10.7 Fold-Specific Feature Selection and PCA
+
+To prevent information leakage during cross-validation, variability filtering, differential expression analysis, feature selection, and principal component analysis are independently repeated within each fold.
+
+```{r}
+library(limma)
+library(caret)
+library(MASS)
+# Recover cleaned expression data
+if(!exists("dat.clean")){
+load("cleaned_expression_working.RData") }
+invisible(gc())
+# Define fold-specific preprocessing function
+prepare.fold <- function(fold){
+# Identify fold-specific sample indices
+tr <- cv.train[[fold]]
+va <- cv.test[[fold]]
+tr.idx <- train.idx[tr]
+va.idx <- train.idx[va]
+fold.ann <- ann.train[tr,]
+# Calculate variability in small batches
+fold.sd <- numeric(nrow(dat.clean))
+for(i in seq(1,nrow(dat.clean),by=2000)){
+idx <- i:min(i+1999,nrow(dat.clean))
+fold.sd[idx] <- apply(
+dat.clean[idx,tr.idx],
+1,sd,na.rm=T)
+}
+# Filter low-variability probe sets
+fold.cutoff <- quantile(fold.sd,0.25)
+fold.keep <- which(
+fold.sd>=fold.cutoff)
+fold.dat <- dat.clean[
+fold.keep,tr.idx]
+# Construct experimental design
+fold.design <- model.matrix(
+~0+fold.ann$Class)
+colnames(fold.design) <- levels(
+fold.ann$Class)
+fold.block <- factor(fold.ann$Patient)
+# Estimate within-patient correlation
+set.seed(123+fold)
+cor.idx <- sample(
+seq_len(nrow(fold.dat)),5000)
+fold.cor <- duplicateCorrelation(
+fold.dat[cor.idx,],
+fold.design,
+block=fold.block)
+consensus <- fold.cor$consensus.correlation
+rm(fold.cor,cor.idx)
+invisible(gc())
+# Fit patient-blocked linear model
+fold.fit <- lmFit(
+fold.dat,
+fold.design,
+block=fold.block,
+correlation=consensus)
+# Define independent contrasts
+fold.contrasts <- makeContrasts(
+PP_vs_NN=PP-NN,
+PN_vs_NN=PN-NN,
+levels=fold.design)
+fold.fit <- contrasts.fit(
+fold.fit,fold.contrasts)
+fold.fit <- eBayes(fold.fit)
+# Apply multiple-testing correction
+fold.adj <- p.adjust(
+fold.fit$F.p.value,
+method="BH")
+# Identify significant probe sets
+sig <- which(fold.adj<0.05)
+# Rank significant features
+ranked <- sig[order(
+fold.fit$F[sig],
+decreasing=T)]
+# Retain up to 1,000 features
+selected <- head(ranked,1000)
+stopifnot(length(selected)>=10)
+probes <- rownames(fold.dat)[selected]
+# Construct selected expression matrices
+fold.train <- fold.dat[probes,]
+fold.valid <- dat.clean[
+probes,va.idx]
+# Release large temporary objects
+rm(fold.dat,fold.fit,fold.sd)
+invisible(gc())
+# Fit training-only PCA
+fold.pca <- prcomp(
+t(fold.train),
+center=T,
+scale.=F,
+rank.=10)
+# Extract training scores
+fold.train.scores <- fold.pca$x
+# Project validation samples
+fold.valid.scores <- predict(
+fold.pca,
+newdata=t(fold.valid))
+# Return compact fold-specific results
+return(list(
+Fold=fold,
+Train=fold.train.scores,
+Validation=fold.valid.scores,
+Train.Class=ann.train$Class[tr],
+Validation.Class=ann.train$Class[va],
+Validation.Index=va,
+Features=probes,
+Significant=length(sig),
+SD.Cutoff=fold.cutoff,
+Correlation=consensus,
+Variance=100*fold.pca$sdev[1:10]^2/
+sum(fold.pca$sdev^2)
+)) }
+```
+
+## 10.8 Initial Cross-Validation Fold Assessment
+
+The preprocessing function is initially evaluated using the first cross-validation fold to verify its operation before processing the remaining folds.
+
+```{r}
+# Process first fold
+fold1 <- prepare.fold(1)
+# Examine selected features
+length(fold1$Features)
+# Examine significant features
+fold1$Significant
+# Examine variability threshold
+fold1$SD.Cutoff
+# Examine within-patient correlation
+fold1$Correlation
+# Examine PCA score dimensions
+dim(fold1$Train)
+dim(fold1$Validation)
+# Examine explained variance
+round(fold1$Variance,2)
+# Examine class distributions
+table(fold1$Train.Class)
+table(fold1$Validation.Class)
+invisible(gc())
+```
+
+The first cross-validation fold successfully retained 1,000 statistically significant probe sets from 26,125 significant features. The estimated within-patient correlation was 0.2328242, and the first ten principal components collectively explained approximately 92.24% of the fold-training expression variance.
+
+## 10.9 Complete Fold-Specific Preprocessing
+
+The preprocessing procedure is repeated independently across all five cross-validation folds. The first fold is reused and the remaining four folds are computed using the same procedure.
+
+```{r}
+cv.results <- vector("list",5)
+cv.results[[1]] <- fold1
+for(f in 2:5){
+  cv.results[[f]] <- prepare.fold(f)
+}
+# Summarize preprocessing results
+cv.preprocessing <- do.call(rbind,
+lapply(cv.results,function(x){
+data.frame(
+Fold=x$Fold,
+Training.Samples=nrow(x$Train),
+Validation.Samples=nrow(x$Validation),
+Significant.Features=x$Significant,
+Selected.Features=length(x$Features),
+SD.Cutoff=round(x$SD.Cutoff,5),
+Correlation=round(x$Correlation,5),
+PC1.Variance=round(x$Variance[1],2),
+PC10.Cumulative=round(sum(x$Variance),2)
+)
+}))
+# Display preprocessing summary
+print(cv.preprocessing)
+# Remove large expression matrix
+if(exists("dat.clean")){
+rm(dat.clean) }
+invisible(gc())
+```
+
+The fold-specific preprocessing results demonstrated consistent feature selection and principal component variance across all five cross-validation folds. Each fold independently retained 1,000 statistically significant probe sets, and the first ten principal components collectively explained between 92.15% and 92.70% of the expression variance.
+
+## 10.10 Cross-Validation Classification Model Comparison
+
+Three classification algorithms are evaluated using patient-grouped five-fold cross-validation: Linear Discriminant Analysis, Linear Support Vector Machine, and Random Forest.
+
+Each classifier is evaluated using 2, 5, and 10 principal components to investigate the influence of dimensionality on classification performance.
+
+```{r}
+library(caret)
+library(MASS)
+library(e1071)
+library(randomForest)
+invisible(gc())
+# Define candidate models
+methods <- c("LDA","Linear SVM","Random Forest")
+# Define candidate numbers of PCs
+pc.options <- c(2,5,10)
+# Initialize performance results
+model.results <- list()
+# Initialize out-of-fold predictions
+cv.predictions <- list()
+# Define biological class levels
+class.levels <- c("NN","PN","PP")
+# Evaluate candidate configurations
+for(method in methods){
+for(k in pc.options){
+for(f in 1:5){
+set.seed(123+f)
+# Recover fold-specific PCA scores
+fold <- cv.results[[f]]
+x.train <- fold$Train[,1:k,drop=F]
+x.valid <- fold$Validation[,1:k,drop=F]
+y.train <- factor(
+fold$Train.Class,
+levels=class.levels)
+y.valid <- factor(
+fold$Validation.Class,
+levels=class.levels)
+# Linear Discriminant Analysis
+if(method=="LDA"){
+model <- MASS::lda(
+x=x.train,
+grouping=y.train)
+pred <- predict(
+model,x.valid)$class
+}
+# Linear Support Vector Machine
+if(method=="Linear SVM"){
+model <- e1071::svm(
+x=x.train,
+y=y.train,
+kernel="linear",
+cost=1,
+scale=T)
+pred <- predict(
+model,x.valid)
+}
+# Random Forest
+if(method=="Random Forest"){
+model <- randomForest::randomForest(
+x=x.train,
+y=y.train,
+ntree=500,
+mtry=max(1,floor(sqrt(k))))
+pred <- predict(
+model,x.valid)
+}
+# Standardize predicted class levels
+pred <- factor(
+pred,levels=class.levels)
+# Calculate classification metrics
+cm <- caret::confusionMatrix(
+data=pred,
+reference=y.valid)
+# Store fold-level performance
+model.results[[length(model.results)+1]] <-
+data.frame(
+Model=method,
+PCs=k,
+Fold=f,
+Accuracy=unname(
+cm$overall["Accuracy"]),
+Kappa=unname(
+cm$overall["Kappa"]),
+Balanced.Accuracy=mean(
+cm$byClass[,"Balanced Accuracy"])
+)
+# Store validation predictions
+cv.predictions[[length(cv.predictions)+1]] <-
+data.frame(
+Model=method,
+PCs=k,
+Fold=f,
+Sample.Index=fold$Validation.Index,
+Actual=y.valid,
+Predicted=pred)
+# Remove temporary model
+rm(model,cm)
+invisible(gc())
+}
+cat(method,"with",k,
+"PCs completed\n")
+} }
+# Combine performance results
+cv.performance <- do.call(
+rbind,model.results)
+# Combine validation predictions
+cv.predictions <- do.call(
+rbind,cv.predictions)
+# Verify number of completed model fits
+nrow(cv.performance)
+# Calculate mean cross-validation performance
+cv.summary <- aggregate(
+cbind(Accuracy,Kappa,Balanced.Accuracy)~
+Model+PCs,
+data=cv.performance,
+FUN=mean)
+# Calculate accuracy variability
+cv.sd <- aggregate(
+Accuracy~Model+PCs,
+data=cv.performance,
+FUN=sd)
+names(cv.sd)[3] <- "Accuracy.SD"
+# Combine performance summaries
+cv.summary <- merge(
+cv.summary,cv.sd,
+by=c("Model","PCs"))
+# Rank candidate models
+cv.summary <- cv.summary[
+order(-cv.summary$Accuracy,
+-cv.summary$Balanced.Accuracy,
+cv.summary$PCs),]
+rownames(cv.summary) <- NULL
+# Display model comparison
+print(cv.summary,digits=4)
+# Release temporary objects
+rm(model.results,fold,
+x.train,x.valid,y.train,y.valid)
+invisible(gc())
+```
+
+## 10.11 Classification Model Performance Visualization
+
+Classification performance is compared across the nine candidate configurations using mean cross-validation accuracy, balanced accuracy, Cohen's Kappa, and variability across folds.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+# Construct accuracy comparison matrix
+accuracy.matrix <- with(
+cv.summary,
+tapply(Accuracy,list(Model,PCs),mean))
+accuracy.matrix <- accuracy.matrix[
+c("LDA","Linear SVM","Random Forest"),]
+# Display accuracy percentages
+round(accuracy.matrix*100,2)
+# Define model colors
+model.col <- c("steelblue","orange","seagreen3")
+# Compare classification accuracy
+bp <- barplot(
+accuracy.matrix*100,
+beside=T,
+col=model.col,
+ylim=c(0,115),
+xlab="Number of Principal Components",
+ylab="Mean Cross-Validation Accuracy (%)",
+main="Classification Model Performance",
+legend.text=rownames(accuracy.matrix),
+args.legend=list(
+x="topright",
+bty="n"))
+# Add accuracy labels
+text(
+bp,
+accuracy.matrix*100+2,
+labels=round(accuracy.matrix*100,1),
+cex=0.8)
+# Add random classification reference
+abline(h=100/3,col="red",lty=2)
+```
+
+## 10.12 Cross-Validation Performance Variability
+
+The distribution of classification accuracy across the five folds is examined to assess model stability.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+# Construct model configuration labels
+cv.performance$Configuration <- paste(
+cv.performance$Model,
+cv.performance$PCs,
+"PCs")
+# Define configuration order
+configuration.order <- paste(
+cv.summary$Model,
+cv.summary$PCs,
+"PCs")
+cv.performance$Configuration <- factor(
+cv.performance$Configuration,
+levels=configuration.order)
+# Plot accuracy distributions
+par(mar=c(10,4,4,2))
+boxplot(
+I(Accuracy*100)~Configuration,
+data=cv.performance,
+col=c("lightgreen",rep("lightblue",8)),
+las=2,
+ylim=c(0,100),
+ylab="Cross-Validation Accuracy (%)",
+xlab="",
+main="Classification Accuracy Across Five Folds")
+# Display individual fold results
+stripchart(
+I(Accuracy*100)~Configuration,
+data=cv.performance,
+vertical=T,
+method="jitter",
+pch=19,
+col="darkblue",
+add=T)
+abline(h=100/3,col="red",lty=2)
+par(mar=c(5,4,4,2)+0.1)
+```
+
+## 10.13 Final Classification Model Selection
+
+```{r}
+# Identify highest-ranked configuration
+best.model <- cv.summary[1,]
+best.model
+# Determine selected number of components
+optimal.pc <- best.model$PCs
+optimal.pc
+# Calculate cumulative explained variance
+sum(train.pca.var[1:optimal.pc])
+```
+
+Linear Discriminant Analysis using five principal components achieved the highest mean cross-validation accuracy (77.20%), Cohen's Kappa (0.6565), and mean balanced accuracy (82.78%).
+
+The first five training-derived principal components collectively explained approximately 89.34% of the expression variance.
+
+LDA was selected because of its observed predictive performance, relatively low dimensionality, and biological interpretability. Its linear discriminant coefficients can be projected back into the original probe expression space to identify influential genes.
+
+Although LDA achieved the highest observed mean performance, the differences between the leading classifiers were small relative to their fold-to-fold variability. Therefore, these results do not establish statistically significant superiority over alternative classifiers.
+
+The held-out patient partition remains unused during classifier selection and will subsequently be used for final internal performance evaluation.
+
+## 10.14 Final Linear Discriminant Analysis Model
+
+Following patient-grouped cross-validation, Linear Discriminant Analysis using five principal components is selected as the final classification model.
+
+The MASS package implements LDA by identifying linear combinations of predictors that maximize between-class separation relative to within-class variability.
+
+The final model is fitted using all training observations and subsequently applied to the held-out testing dataset.
+
+```{r}
+library(MASS)
+library(caret)
+# Extract selected principal components
+lda.train <- train.scores[
+,1:optimal.pc,drop=F]
+lda.test <- test.scores[
+,1:optimal.pc,drop=F]
+# Verify sample alignment
+stopifnot(
+all(rownames(lda.train)==ann.train$Sample),
+all(rownames(lda.test)==ann.test$Sample))
+# Fit final LDA model
+lda.model <- MASS::lda(
+x=lda.train,
+grouping=ann.train$Class)
+# Display model parameters
+lda.model
+# Predict training samples
+lda.train.pred <- predict(
+lda.model,
+newdata=lda.train)
+# Predict held-out testing samples
+lda.test.pred <- predict(
+lda.model,
+newdata=lda.test)
+# Examine discriminant coefficients
+lda.model$scaling
+# Examine discriminant score dimensions
+dim(lda.train.pred$x)
+dim(lda.test.pred$x)
+# Examine predicted class distribution
+table(lda.test.pred$class)
+```
+
+## 10.15 Classification Performance Assessment
+
+Classification performance is evaluated using a confusion matrix, overall accuracy, Cohen's Kappa, and class-specific performance metrics.
+
+```{r}
+# Training confusion matrix
+train.cm <- caret::confusionMatrix(
+data=lda.train.pred$class,
+reference=ann.train$Class)
+# Testing confusion matrix
+test.cm <- caret::confusionMatrix(
+data=lda.test.pred$class,
+reference=ann.test$Class)
+# Display training confusion matrix
+train.cm$table
+# Display testing confusion matrix
+test.cm$table
+# Display complete testing performance
+test.cm
+# Compare overall performance
+performance.comparison <- data.frame(
+Dataset=c(
+"Training",
+"Cross-validation",
+"Testing"),
+Accuracy=c(
+unname(train.cm$overall["Accuracy"]),
+best.model$Accuracy,
+unname(test.cm$overall["Accuracy"])),
+Kappa=c(
+unname(train.cm$overall["Kappa"]),
+best.model$Kappa,
+unname(test.cm$overall["Kappa"])),
+Balanced.Accuracy=c(
+mean(train.cm$byClass[,"Balanced Accuracy"]),
+best.model$Balanced.Accuracy,
+mean(test.cm$byClass[,"Balanced Accuracy"])) )
+print(performance.comparison,digits=4)
+# Extract class-specific performance
+class.performance <- test.cm$byClass[
+,c("Sensitivity",
+"Specificity",
+"Precision",
+"F1",
+"Balanced Accuracy")]
+round(class.performance,4)
+invisible(gc())
+```
+
+Balanced accuracy is the mean of the class-specific one-versus-rest balanced accuracies (each the mean of sensitivity and specificity).
+
+The final LDA classifier achieved a held-out testing accuracy of 80.36%, Cohen's Kappa of 0.7036, and mean class-specific balanced accuracy of 85.07%.
+
+All 18 lesional psoriasis samples were correctly classified. Misclassification occurred exclusively between healthy and non-lesional skin samples, consistent with the transcriptional overlap observed during exploratory and confirmatory analyses.
+
+## 10.16 Visualization of Predicted and Actual Classes
+
+Testing samples are visualized using the two linear discriminant axes. Point colors represent predicted biological classes, while point symbols represent actual biological classes.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+# Define predicted class colors
+class.col <- c(
+NN="lightblue",
+PN="orange",
+PP="red")
+# Define actual class symbols
+class.pch <- c(
+NN=21,
+PN=22,
+PP=24)
+# Extract testing discriminant scores
+ld.scores <- lda.test.pred$x
+# Define predicted and actual classes
+predicted <- lda.test.pred$class
+actual <- ann.test$Class
+# Identify misclassified samples
+incorrect <- which(predicted!=actual)
+# Create discriminant score plot
+plot(
+ld.scores[,1],
+ld.scores[,2],
+type="n",
+xlab="Linear Discriminant 1 (98.99%)",
+ylab="Linear Discriminant 2 (1.01%)",
+main="LDA Classification of Held-Out Samples")
+grid()
+abline(h=0,v=0,
+col="grey70",lty=2)
+# Add testing samples
+points(
+ld.scores[,1],
+ld.scores[,2],
+pch=class.pch[as.character(actual)],
+bg=class.col[as.character(predicted)],
+col="black",
+cex=1.5)
+# Highlight incorrectly classified samples
+points(
+ld.scores[incorrect,1],
+ld.scores[incorrect,2],
+pch=1,
+col="purple",
+cex=2.3,
+lwd=1.5)
+# Legend for predicted classes
+legend(
+"topright",
+legend=c("NN","PN","PP"),
+pt.bg=class.col,
+pch=21,
+title="Predicted Class",
+pt.cex=1.4,
+bg="white")
+# Legend for actual classes
+legend(
+"bottomright",
+legend=c("NN","PN","PP"),
+pch=class.pch,
+pt.bg="white",
+title="Actual Class",
+pt.cex=1.4,
+bg="white")
+# Legend for classification errors
+legend(
+"topleft",
+legend="Misclassified",
+pch=1,
+col="purple",
+pt.cex=1.5,
+bty="n")
+# Number of correct classifications
+sum(predicted==actual)
+# Number of incorrect classifications
+length(incorrect)
+# Examine misclassified samples
+data.frame(
+Sample=ann.test$Sample[incorrect],
+Patient=ann.test$Patient[incorrect],
+Actual=actual[incorrect],
+Predicted=predicted[incorrect])
+```
+
+# 11. Identification of Discriminant Genes
+
+## 11.1 Reconstruction of Probe-Level Discriminant Weights
+
+The final LDA model was constructed using five principal components rather than individual expression features. Therefore, the PCA loading matrix is multiplied by the LDA coefficients to reconstruct discriminant weights in the original probe expression space.
+
+LD1 is selected for interpretation because it accounts for 98.99% of the discriminant trace and primarily distinguishes lesional psoriasis samples from healthy and non-lesional samples.
+
+```{r}
+# Extract PCA loading matrix
+pca.rotation <- train.pca$rotation[
+,1:optimal.pc,drop=F]
+# Extract LD1 coefficients
+lda.coefficients <- lda.model$scaling[
+,1,drop=F]
+# Examine matrix dimensions
+dim(pca.rotation)
+dim(lda.coefficients)
+# Verify component alignment
+stopifnot(identical(
+colnames(pca.rotation),
+rownames(lda.coefficients)))
+# Reconstruct probe-level weights
+gene.weights <- pca.rotation %*%
+lda.coefficients
+# Determine training class positions
+ld1.means <- tapply(
+lda.train.pred$x[,1],
+ann.train$Class,
+mean)
+ld1.means
+# Orient positive direction toward lesional skin
+direction <- ifelse(
+ld1.means["PP"]>ld1.means["NN"],
+1,-1)
+gene.weights <- gene.weights*direction
+# Construct discriminant weight table
+discriminant.results <- data.frame(
+Probe=rownames(gene.weights),
+LD1.Weight=as.numeric(gene.weights))
+# Examine weight distribution
+summary(discriminant.results$LD1.Weight)
+# Rank positive discriminant probes
+positive.probes <- discriminant.results[
+order(discriminant.results$LD1.Weight,
+decreasing=T),]
+# Rank negative discriminant probes
+negative.probes <- discriminant.results[
+order(discriminant.results$LD1.Weight),]
+# Display top 20 positive candidates
+head(positive.probes,20)
+# Display top 20 negative candidates
+head(negative.probes,20)
+```
+
+## 11.2 Distribution of Discriminant Weights
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+hist(
+discriminant.results$LD1.Weight,
+breaks=40,
+col="lightblue",
+border="white",
+main="Distribution of LD1 Probe Weights",
+xlab="Discriminant Weight",
+ylab="Number of Probe Sets")
+abline(v=0,col="red",lty=2,lwd=2)
+# Number of positive weights
+sum(discriminant.results$LD1.Weight>0)
+# Number of negative weights
+sum(discriminant.results$LD1.Weight<0)
+```
+
+The reconstruction of LD1 discriminant weights identified 568 positively weighted and 432 negatively weighted probe sets. The positive direction corresponds to lesional psoriasis, while the negative direction corresponds to the opposing discriminant direction.
+
+## 11.3 Biological Annotation of Discriminant Probe Sets
+
+The AnnotationDbi package enables biological identifier mapping, while hgu133plus2.db provides platform-specific annotations for the Affymetrix Human Genome U133 Plus 2.0 microarray.
+
+Probe identifiers are mapped to gene symbols, full gene names, and Entrez Gene identifiers to facilitate biological interpretation and subsequent DAVID functional enrichment analysis.
+
+```{r}
+library(AnnotationDbi)
+library(hgu133plus2.db)
+# Annotate selected probe sets
+probe.annotation <- AnnotationDbi::select(
+hgu133plus2.db,
+keys=discriminant.results$Probe,
+columns=c("SYMBOL","GENENAME","ENTREZID"),
+keytype="PROBEID")
+# Combine annotations and discriminant weights
+annotated.weights <- merge(
+discriminant.results,
+probe.annotation,
+by.x="Probe",
+by.y="PROBEID",
+all.x=T)
+# Examine annotation completeness
+dim(annotated.weights)
+length(unique(annotated.weights$Probe))
+length(unique(
+annotated.weights$Probe[
+!is.na(annotated.weights$SYMBOL)]))
+# Rank positive discriminant features
+positive.annotated <- annotated.weights[
+order(annotated.weights$LD1.Weight,
+decreasing=T),]
+# Rank negative discriminant features
+negative.annotated <- annotated.weights[
+order(annotated.weights$LD1.Weight),]
+# Display top candidates
+print(head(positive.annotated,20),
+row.names=F)
+print(head(negative.annotated,20),
+row.names=F)
+invisible(gc())
+```
+
+## 11.4 Selection of the Ten Most Discriminant Genes
+
+Of the 1,000 selected probe sets, 988 were successfully mapped to gene symbols. Ambiguous probe-to-gene mappings were excluded, and duplicate gene identities were resolved by retaining the probe with the largest absolute discriminant weight.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 7
+# Remove missing annotations
+valid <- annotated.weights[
+!is.na(annotated.weights$SYMBOL) &
+!is.na(annotated.weights$ENTREZID),]
+# Identify uniquely mapped probes
+mapping.count <- tapply(
+valid$ENTREZID,
+valid$Probe,
+function(x)
+length(unique(x)))
+unique.probes <- names(
+mapping.count[mapping.count==1])
+valid <- valid[
+valid$Probe %in% unique.probes,]
+# Retain strongest probe per gene
+valid <- valid[
+order(abs(valid$LD1.Weight),
+decreasing=T),]
+valid <- valid[
+!duplicated(valid$ENTREZID),]
+# Select five positive genes
+top.positive <- head(
+valid[order(-valid$LD1.Weight),],5)
+# Select five negative genes
+top.negative <- head(
+valid[order(valid$LD1.Weight),],5)
+# Combine final genes
+top.genes <- rbind(
+top.positive,top.negative)
+rownames(top.genes) <- NULL
+print(top.genes)
+# Visualize signed discriminant weights
+plot.genes <- top.genes[
+order(top.genes$LD1.Weight),]
+# Increase bottom margin for legend
+old.par <- par(mar=c(9,8,4,2))
+# Construct horizontal bar plot
+barplot(
+plot.genes$LD1.Weight,
+names.arg=plot.genes$SYMBOL,
+horiz=T,
+las=1,
+col=ifelse(
+plot.genes$LD1.Weight>0,
+"red","steelblue"),
+xlim=c(-0.04,0.08),
+xlab="LD1 Discriminant Weight",
+main="Top Ten Discriminant Genes")
+# Add zero reference line
+abline(v=0,lty=2)
+# Add legend below the graph
+legend(
+"bottom",
+inset=c(0,-0.32),
+legend=c(
+"Positive Weight (Lesional Skin Direction)",
+"Negative Weight (Healthy/Non-Lesional Direction)"),
+fill=c("red","steelblue"),
+title="Discriminant Direction",
+bty="n",
+xpd=NA,
+cex=0.85)
+# Restore original graphical parameters
+par(old.par)
+# Export final gene table
+write.csv(
+top.genes,
+"Top10_Discriminant_Genes.csv",
+row.names=F)
+# Export DAVID gene identifiers
+writeLines(
+as.character(top.genes$ENTREZID),
+"DAVID_Top10_Entrez.txt")
+# Display DAVID input
+top.genes$ENTREZID
+invisible(gc())
+```
+
+# 12. Functional Enrichment Analysis
+
+DAVID was used to investigate the biological functions of the ten most discriminant genes. The Affymetrix Human Genome U133 Plus 2 Array was selected as the platform-specific background.
+
+Benjamini-adjusted p-values below 0.05 were considered statistically significant.
+
+## 12.1 Functional Annotation and Enrichment
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+stopifnot(setequal(as.character(top.genes$ENTREZID),
+  c("6318","6280","5266","6278","6317","27178","685","145264","11197","8796")))
+# Import DAVID reports
+david.chart <- read.csv(
+"DAVIDChartReport_Psoriasis_Top10_LDA_2026-12-03 (1).csv")
+david.cluster <- read.csv(
+"DAVIDFunctAnnotClusterReport_Psoriasis_Top10_LDA_2026-12-03.csv")
+# Identify significant functional terms
+david.sig <- subset(
+david.chart,Benjamini<0.05)
+# Number of reported and significant terms
+nrow(david.chart)
+nrow(david.sig)
+# Rank by adjusted p-value
+david.sig <- david.sig[
+order(david.sig$Benjamini),]
+print(david.sig[,c(
+"Category","Term","Count",
+"Fold.Enrichment","Benjamini")])
+# Select top ten significant terms
+david.plot <- head(david.sig,10)
+david.plot <- david.plot[
+order(david.plot$Benjamini,
+decreasing=T),]
+# Plot enrichment significance
+if(nrow(david.plot)>0){
+old.par <- par(mar=c(7,19,4,2))
+barplot(
+-log10(pmax(david.plot$Benjamini,
+.Machine$double.xmin)),
+names.arg=david.plot$Term,
+horiz=T,
+las=1,
+col="steelblue",
+cex.names=0.75,
+xlab="-log10(Benjamini Adjusted P-value)",
+main="DAVID Functional Enrichment")
+abline(
+v=-log10(0.05),
+col="red",lty=2,lwd=2)
+legend(
+"bottom",
+inset=c(0,-0.23),
+legend="Adjusted P-value = 0.05",
+col="red",
+lty=2,
+lwd=2,
+bty="n",
+xpd=NA)
+par(old.par)
+} else {
+print("No terms passed the adjusted significance threshold.") }
+```
+
+## 12.2 Functional Annotation Clustering
+
+Functional annotation clustering groups related biological annotations to reduce redundancy and identify shared functional themes.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+# Extract unique cluster scores
+cluster.summary <- unique(
+david.cluster[,c(
+"Cluster",
+"Cluster.Enrichment.Score")])
+cluster.summary <- cluster.summary[
+complete.cases(cluster.summary),]
+print(cluster.summary)
+# Visualize functional clusters
+barplot(
+cluster.summary$Cluster.Enrichment.Score,
+names.arg=paste(
+"Cluster",cluster.summary$Cluster),
+col=ifelse(
+cluster.summary$Cluster.Enrichment.Score>=1.3,
+"steelblue","lightblue"),
+ylim=c(0,max(
+1.3,cluster.summary$Cluster.Enrichment.Score)*1.2),
+ylab="Enrichment Score",
+main="DAVID Functional Annotation Clusters")
+abline(h=1.3,col="red",lty=2,lwd=2)
+legend(
+"topright",
+legend=c(
+"Score >= 1.3",
+"Score < 1.3",
+"Reference threshold"),
+fill=c("steelblue","lightblue",NA),
+border=c("black","black",NA),
+lty=c(NA,NA,2),
+col=c("steelblue","lightblue","red"),
+bty="n",
+cex=0.8)
+invisible(gc())
+```
+
+The DAVID functional enrichment analysis identified 11 statistically significant annotation terms among 34 reported terms following Benjamini correction.
+
+The extracellular region was the most statistically significant annotation, encompassing nine of the ten discriminant genes. Protease inhibition and serpin-related annotations demonstrated substantial fold enrichment.
+
+The cluster score of 1.3 is a descriptive reference, not a multiple-testing-adjusted significance threshold.
+
+Functional annotation clustering identified three clusters, with Cluster 1 exhibiting the highest enrichment score of 4.12. This cluster represents the predominant biological theme associated with protease inhibition and the serpin protein family.
+
+These findings suggest that extracellular biological processes and protease regulation are important functional characteristics of the selected psoriasis classification features.
+
+However, several significant annotations describe overlapping protein families and should not be interpreted as independent biological discoveries. The small gene list and platform-specific background also limit the generalizability of the enrichment results.
+
+## 12.3 Biological Functions of the Top Ten Discriminant Genes
+
+The DAVID Functional Annotation Table was examined to identify the molecular functions, biological processes and associated pathways of the five positive and five negative LD1 discriminant genes.
+
+### Positive Discriminant Genes
+
+| Gene     | Gene Name                       | LD1 Weight | DAVID Functional Annotations                                                                          |
+| -------- | ------------------------------- | ---------: | ----------------------------------------------------------------------------------------------------- |
+| SERPINB4 | Serpin family B member 4        |    0.07457 | Regulation of proteolysis; serine-type endopeptidase inhibitor activity.                              |
+| S100A9   | S100 calcium binding protein A9 |    0.05154 | Innate immune response; neutrophil chemotaxis; IL-17 signaling pathway.                               |
+| PI3      | Peptidase inhibitor 3           |    0.04633 | Protease inhibition; antibacterial response; cornification; structural constituent of skin epidermis. |
+| S100A7   | S100 calcium binding protein A7 |    0.04550 | Epidermis development; keratinocyte differentiation; antimicrobial response; IL-17 signaling pathway. |
+| SERPINB3 | Serpin family B member 3        |    0.04363 | Regulation of apoptosis; serine-type and cysteine-type endopeptidase inhibitor activity.              |
+
+
+
+### Negative Discriminant Genes
+
+| Gene      | Gene Name                 | LD1 Weight | DAVID Functional Annotations                                                                                 |
+| --------- | ------------------------- | ---------: | ------------------------------------------------------------------------------------------------------------ |
+| IL37      | Interleukin 37            |   -0.03283 | Negative regulation of inflammatory response, interleukin-6 production and tumor necrosis factor production. |
+| BTC       | Betacellulin              |   -0.03105 | Growth factor activity; epidermal growth factor receptor signaling; ErbB signaling pathway.                  |
+| SERPINA12 | Serpin family A member 12 |   -0.02153 | Serine-type endopeptidase inhibitor activity; molecular function inhibitor activity.                         |
+| WIF1      | Wnt inhibitory factor 1   |   -0.02122 | Wnt-protein binding; negative regulation of Wnt signaling.                                                   |
+| SCEL      | Sciellin                  |   -0.02116 | Epidermis development; keratinocyte differentiation; regulation of canonical Wnt signaling.                  |
+
+
+
+### Biological Interpretation
+
+The positive discriminant genes predominantly represent inflammatory responses, antimicrobial defense, epidermal differentiation and protease regulation. These functional characteristics are consistent with the inflammatory and epidermal abnormalities associated with psoriatic lesions.
+
+The negative discriminant genes represent anti-inflammatory regulation, growth factor signaling, protease inhibition and epidermal differentiation.
+
+S100A7 and S100A9 are particularly relevant because both are associated with the IL-17 signaling pathway, an important pathway in psoriasis biology. However, individual pathway membership does not establish statistically significant pathway enrichment.
+
+Together, these annotations provide biological context for the classification model and suggest that its discriminant features capture differences in inflammatory regulation and epidermal biology.
+
+Discriminant weights represent contributions to the classification axis rather than individual gene expression fold changes. Therefore, these findings should not be interpreted as evidence of causality or independently validated biomarkers.
+
+Source: DAVID Bioinformatics Resources, Functional Annotation Table, accessed December 3, 2026.
+
+# 13. Conclusions and Limitations
+
+## 13.1 Conclusions
+
+This study investigated whether gene expression profiles could distinguish healthy, non-lesional and lesional skin samples using the publicly available psoriasis dataset GSE13355.
+
+Following outlier assessment, 179 samples were retained. Variability-based filtering reduced the original 54,675 probe sets to 41,006. Patient-blocked differential expression analysis using limma identified 32,306 statistically significant probe sets following Benjamini-Hochberg correction.
+
+The 1,000 most statistically discriminant probe sets were selected for confirmatory analysis. The cumulative variance explained by the first two principal components increased from 43.27% before differential feature selection to 86.50% afterward. Principal component analysis and hierarchical clustering demonstrated clear separation of lesional skin, whereas healthy and non-lesional skin exhibited substantial overlap.
+
+Three classification algorithms were evaluated using five-fold patient-grouped cross-validation. Linear Discriminant Analysis using five principal components achieved the highest observed mean cross-validation accuracy of 77.20%.
+
+The final classification model achieved:
+
+- Training accuracy: 81.30%.
+- Cross-validation accuracy: 77.20%.
+- Held-out internal testing accuracy: 80.36%.
+- Testing balanced accuracy: 85.07%.
+- Testing Cohen's Kappa: 0.7036.
+
+All 18 lesional skin samples in the testing dataset were correctly classified. The 11 misclassified samples occurred exclusively between healthy and non-lesional skin, demonstrating their greater transcriptional similarity.
+
+SERPINB4 and IL37 exhibited the strongest positive and negative discriminant weights, respectively. DAVID identified 11 statistically significant functional annotations, predominantly associated with extracellular localization, protease inhibition and the serpin protein family.
+
+The PN versus NN contrast identified `r pair.summary$Significant[pair.summary$Contrast=="PN_vs_NN"]` significant probe sets after contrast-specific BH correction.
+
+Overall, the results demonstrate that gene expression profiles can effectively distinguish lesional psoriatic skin from healthy and non-lesional skin. However, distinguishing healthy from non-lesional skin remains more challenging.
+
+## 13.2 Limitations
+
+- The dataset originated from a single study and microarray platform, limiting generalizability.
+- Previously normalized and adjusted expression values prevented direct assessment of absolute low expression. Low-variability filtering was therefore used as an alternative.
+- Outlier removal was based on statistical evidence rather than confirmed technical abnormalities.
+- Original dataset preprocessing and exploratory outlier assessment occurred before patient partitioning, potentially influencing held-out performance estimates.
+- The selection of 1,000 probe sets was an analytical decision rather than an independently optimized feature threshold.
+- The classification model was evaluated internally without external dataset validation.
+- Discriminant weights indicate contributions to classification rather than causal relationships or individual expression fold changes.
+- DAVID enrichment was based on ten genes and a platform-specific background that did not account for training-specific feature selection.
+
+## 13.3 Future Directions
+
+Future investigations should validate the classification model using independent psoriasis datasets, examine alternative feature selection thresholds, assess sensitivity to outlier removal and investigate the biological mechanisms associated with the identified discriminant genes.
+
+External validation and experimental investigation would be necessary before considering these genes as clinically relevant biomarkers.
+# References
+
+- Nair RP et al. Genome-wide scan reveals association of psoriasis with IL-23 and NF-kappaB pathways. *Nature Genetics*. 2009;41:199–204. https://pubmed.ncbi.nlm.nih.gov/19169254/
+- NCBI Gene Expression Omnibus. GSE13355 and GPL570. https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE13355
+- Ritchie ME et al. limma powers differential expression analyses for RNA-sequencing and microarray studies. *Nucleic Acids Research*. 2015;43:e47. https://doi.org/10.1093/nar/gkv007
+- Benjamini Y, Hochberg Y. Controlling the false discovery rate: a practical and powerful approach to multiple testing. *JRSS B*. 1995;57:289–300.
+- DAVID Bioinformatics Resources. https://davidbioinformatics.nih.gov/ (accessed December 3, 2026).
+- R package documentation: `stats`, `gplots`, `limma`, `MASS`, `caret`, `e1071`, `randomForest`, `AnnotationDbi`, and `hgu133plus2.db`.
